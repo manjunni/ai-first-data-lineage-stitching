@@ -31,6 +31,9 @@ from src.visualization.diagram_generator import (
 )
 from src.sme.email_handler import parse_email_responses, parse_responses_from_text
 from src.sme.file_handlers import extract_text_from_file, FileHandlerError
+from src.sme.artifact_replies import (
+    ArtifactReplyError, build_artifact_responses, classify_upload,
+)
 from src.graph.models import ConfidenceLevel
 from src.auth import authenticate, role_can_publish, role_can_review, role_for_user
 from config.settings import settings
@@ -441,9 +444,10 @@ async def submit_sme_responses(run_id: str, payload: SmeResponsePayload):
 @app.post("/runs/{run_id}/responses/files", response_model=RunSummary, tags=["sme"])
 async def submit_sme_responses_files(
     run_id: str,
-    files: Optional[list[UploadFile]] = File(None, description="Gap-fixing response files (.txt, .docx, .xlsx, .pdf, .json)"),
+    files: Optional[list[UploadFile]] = File(None, description="Reply files: text answers (.txt, .docx, .xlsx, .pdf, .json) or lineage artifacts (.sql, .py, .ipynb, ADF/PBI .json)"),
     text: Optional[str] = Form(None, description="Direct text input (alternative to files)"),
     sme_email: Optional[str] = Form(None, description="SME email address"),
+    gap_ids: Optional[str] = Form(None, description="Optional comma-separated gap ids the uploaded artifact(s) answer"),
 ):
     """
     Submit SME gap-fixing responses via file upload or direct text.
@@ -454,6 +458,13 @@ async def submit_sme_responses_files(
     - .xlsx — Excel spreadsheets (rows with gap IDs and answers)
     - .pdf — PDF documents (text extracted)
     - .json — Structured JSON data
+    - .sql / .py / .ipynb — a script or notebook that supplies the missing lineage
+    - ADF / Power BI / UC `.json` — pipeline, dataset or model definitions
+
+    Scripts and definitions are *artifacts*: they are parsed (never executed) with
+    the normal deterministic-first parsers, merged into the graph, and gaps are
+    re-detected — a gap closes when the new lineage covers it. `gap_ids` (or a
+    `# REF: <gap-id>` header line in the script) is optional and used for audit only.
     
     Can combine files and direct text input. All responses are merged and processed together.
     
@@ -469,6 +480,13 @@ async def submit_sme_responses_files(
         for file in files:
             try:
                 file_bytes = await file.read()
+                kind, artifact = classify_upload(file.filename, file_bytes)
+                if kind == "artifact":
+                    explicit = [g for g in (gap_ids or "").split(",") if g.strip()]
+                    all_responses.extend(build_artifact_responses(
+                        artifact, sme_email, run_id, explicit_gap_ids=explicit,
+                    ))
+                    continue
                 file_text = extract_text_from_file(file.filename, file_bytes)
                 file_responses = parse_responses_from_text(
                     file_text,
@@ -476,7 +494,7 @@ async def submit_sme_responses_files(
                     run_id=run_id
                 )
                 all_responses.extend(file_responses)
-            except FileHandlerError as e:
+            except (FileHandlerError, ArtifactReplyError) as e:
                 raise HTTPException(
                     status_code=400,
                     detail=f"Failed to process file '{file.filename}': {str(e)}"
@@ -500,7 +518,7 @@ async def submit_sme_responses_files(
     if not all_responses:
         raise HTTPException(
             status_code=400,
-            detail="No gap responses found in files or text. Provide files with [REF:gap-id]: answer patterns or direct text input."
+            detail="No gap responses found in files or text. Provide files with [REF:gap-id]: answer patterns, a lineage artifact (.sql/.py/.ipynb/ADF or PBI .json), or direct text input."
         )
 
     # Resume agent with all responses

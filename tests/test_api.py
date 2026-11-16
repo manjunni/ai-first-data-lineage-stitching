@@ -467,6 +467,36 @@ class TestSubmitResponsesFiles:
         assert resp.status_code == 400
         assert "Failed to process file" in resp.json()["detail"]
 
+    def test_script_upload_resumes_with_artifact_response(self, client):
+        c, (mock, run_id, state) = client
+        state["status"] = "emails_sent"
+        mock.get_state.return_value = MagicMock(values=state)
+
+        resp = c.post(
+            f"/runs/{run_id}/responses/files",
+            files=[
+                ("files", ("load.sql", io.BytesIO(b"-- REF: 1234abcd-0000\nINSERT INTO a.b SELECT * FROM c.d"), "text/plain")),
+                ("files", ("nb.py", io.BytesIO(b"df = spark.table('x.y')"), "text/plain")),
+            ],
+            data={"sme_email": "sme@corp.com"},
+        )
+        assert resp.status_code == 200
+        resumed = mock.invoke.call_args[0][0].resume
+        arts = [r for r in resumed if r.get("artifact")]
+        assert {r["artifact"]["filename"] for r in arts} == {"load.sql", "nb.py"}
+        assert next(r for r in arts if r["artifact_name"] == "load.sql")["gap_id"] == "1234abcd-0000"
+        assert all(r["sme_email"] == "sme@corp.com" for r in arts)
+
+    def test_binary_script_returns_400(self, client):
+        c, (mock, run_id, state) = client
+        state["status"] = "emails_sent"
+        mock.get_state.return_value = MagicMock(values=state)
+        resp = c.post(
+            f"/runs/{run_id}/responses/files",
+            files={"files": ("bad.py", io.BytesIO(b"\x00\x01"), "application/octet-stream")},
+        )
+        assert resp.status_code == 400
+
 
 
 # ===========================================================================

@@ -23,6 +23,7 @@ from src.ui.components import (
 )
 from src.sme.email_handler import parse_responses_from_text
 from src.sme.file_handlers import FileHandlerError, extract_text_from_file
+from src.sme.artifact_replies import ArtifactReplyError, build_artifact_responses, classify_upload
 from src.auth import role_can_publish, role_for_user
 
 # ---------------------------------------------------------------------------
@@ -981,6 +982,7 @@ def page_submit_responses() -> None:
 
     upload_answers = {}
     upload_errors = []
+    upload_artifacts: list[dict] = []   # scripts/notebooks/ADF-PBI JSON sent as the answer
 
     # Each question accepts either typed text or an uploaded document. The
     # extracted document text is associated with this question's gap ID.
@@ -996,13 +998,22 @@ def page_submit_responses() -> None:
                     label_visibility="collapsed",
                 )
         uploaded = st.file_uploader(
-            "OR Upload a response document",
-            type=["txt", "docx", "xlsx", "pdf", "json"],
+            "OR Upload a response document or a lineage script",
+            type=["txt", "docx", "xlsx", "pdf", "json", "sql", "py", "ipynb"],
             key=f"response_file_{gap_id}",
-            help="Upload a document containing the answer to this question.",
+            help="Upload a document with the answer, or a .sql / .py / .ipynb script or ADF / "
+                 "Power BI .json that contains the missing lineage — the agent parses it.",
         )
         if uploaded is not None:
             try:
+                kind, artifact = classify_upload(uploaded.name, uploaded.getvalue())
+                if kind == "artifact":
+                    upload_artifacts.extend(build_artifact_responses(
+                        artifact, responder_role, run_id, explicit_gap_ids=[gap_id],
+                    ))
+                    st.caption(f"🧩 Lineage artifact ready to parse: {uploaded.name}")
+                    st.divider()
+                    continue
                 extracted_text = extract_text_from_file(
                     uploaded.name, uploaded.getvalue()
                 ).strip()
@@ -1021,7 +1032,7 @@ def page_submit_responses() -> None:
                     upload_errors.append(f"{uploaded.name}: no answer text found")
                 else:
                     st.caption(f"📄 Uploaded answer ready: {uploaded.name}")
-            except (FileHandlerError, ValueError) as exc:
+            except (FileHandlerError, ArtifactReplyError, ValueError) as exc:
                 upload_errors.append(f"{uploaded.name}: {exc}")
             except Exception as exc:
                 upload_errors.append(f"{uploaded.name}: {exc}")
@@ -1055,7 +1066,7 @@ def page_submit_responses() -> None:
             if answer:
                 lines.append(f"[REF:{q['gap_id']}]: {answer}")
 
-        if not lines:
+        if not lines and not upload_artifacts:
             st.error("Please provide at least one answer before submitting.")
             return
 
@@ -1064,7 +1075,8 @@ def page_submit_responses() -> None:
         sender = responder_role
         raw = [{"from": sender, "subject": f"[Lineage Agent] Run {run_id} — reply",
                 "body": reply_text}]
-        parsed = parse_email_responses(raw)
+        parsed = parse_email_responses(raw) if lines else []
+        parsed.extend(upload_artifacts)
 
         for p in parsed:
             p["run_id"] = run_id

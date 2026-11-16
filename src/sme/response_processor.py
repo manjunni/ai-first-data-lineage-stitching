@@ -92,6 +92,8 @@ def apply_responses_to_graph(
         llm = None
 
     for response in responses:
+        if response.get("artifact") or response.get("kind") == "artifact":
+            continue  # lineage artifacts are parsed and merged by the merge_response_artifacts node
         gap_id = response.get("gap_id")
         if not gap_id or gap_id not in gap_index:
             continue

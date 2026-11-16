@@ -24,7 +24,10 @@ _ROOT_SYSTEMS = ROOT_SYSTEMS
 _ADF_NS = "adf://"
 
 
-def stitch_fragments(fragments: list[LineageFragment]) -> LineageGraph:
+def stitch_fragments(
+    fragments: list[LineageFragment],
+    context_fragments: list[LineageFragment] | None = None,
+) -> LineageGraph:
     """
     Merge all parsed fragments into a single lineage graph.
 
@@ -37,7 +40,12 @@ def stitch_fragments(fragments: list[LineageFragment]) -> LineageGraph:
     Post-processing:
     - System boundaries are annotated on every cross-system edge.
     - Dangling edge endpoints (IDs not in node registry) are removed.
+
+    ``context_fragments`` are earlier fragments that are *not* re-merged (their
+    lineage is already in a ``graph_snapshot`` fragment) but still supply
+    orchestration, declared-producer and producer-conflict evidence.
     """
+    context = context_fragments or []
     graph = LineageGraph()
     # full_path → canonical node id
     path_to_id: dict[str, str] = {}
@@ -117,7 +125,7 @@ def stitch_fragments(fragments: list[LineageFragment]) -> LineageGraph:
         for n in f.nodes
     }
 
-    orchestration_by_fragment = _orchestration_tags(fragments)
+    orchestration_by_fragment = _orchestration_tags([*context, *fragments])
 
     # Pass 2: remap edge endpoints to canonical ids, deduplicate edges
     # edge key: (canonical_source_id, canonical_target_id)
@@ -143,7 +151,7 @@ def stitch_fragments(fragments: list[LineageFragment]) -> LineageGraph:
             canonical = edge.model_copy(update={"source_id": src_id, "target_id": tgt_id})
             if frag_orch and not canonical.orchestrated_by:
                 canonical.orchestrated_by = frag_orch
-            if not fragment.raw_metadata.get("catalog_only"):
+            if not fragment.raw_metadata.get("catalog_only") and not fragment.raw_metadata.get("graph_snapshot"):
                 canonical.produced_by = _union(canonical.produced_by, [fragment.artifact_name])
 
             existing = best_edge.get(key)
@@ -173,12 +181,51 @@ def stitch_fragments(fragments: list[LineageFragment]) -> LineageGraph:
     evidenced_ids |= created
 
     _drop_unconnected_catalog_nodes(graph, evidenced_ids)
-    _apply_catalog_declared_producers(graph, fragments)
+    _apply_catalog_declared_producers(graph, [*context, *fragments])
     graph.producer_conflicts = _detect_producer_conflicts(
-        graph, fragments, orchestration_by_fragment,
+        graph, [*context, *fragments], orchestration_by_fragment,
     )
     _annotate_system_boundaries(graph)
     return graph
+
+
+def merge_fragments_into_graph(
+    graph: LineageGraph,
+    new_fragments: list[LineageFragment],
+    prior_fragments: list[LineageFragment] | None = None,
+) -> LineageGraph:
+    """
+    Fold freshly parsed fragments (e.g. an artifact an SME sent as their reply)
+    into an already-stitched graph without losing what the graph has gained
+    since stitching: SME-added edges, attested external producers, resolved
+    producer conflicts and removed stale edges.
+
+    The existing graph is wrapped as a leading ``graph_snapshot`` fragment, so
+    node/edge ids stay canonical and a 0.95 SME edge beats a re-parsed duplicate.
+    ``prior_fragments`` only contribute evidence (conflict claims, orchestration).
+    """
+    if not new_fragments:
+        return graph
+    snapshot = LineageFragment(
+        artifact_name="__graph_snapshot__",
+        artifact_type="graph_snapshot",
+        nodes=[n.model_copy(deep=True) for n in graph.nodes.values()],
+        edges=[e.model_copy(deep=True) for e in graph.edges],
+        raw_metadata={"graph_snapshot": True},
+    )
+    merged = stitch_fragments([snapshot, *new_fragments], context_fragments=prior_fragments)
+
+    # Keep earlier conflict records (resolved ones are audit history; their stale
+    # edges are already gone from the snapshot, so they are not re-detected).
+    fresh_targets = {c.target_id for c in merged.producer_conflicts}
+    for old in graph.producer_conflicts:
+        if old.target_id in fresh_targets:
+            fresh = next(c for c in merged.producer_conflicts if c.target_id == old.target_id)
+            if old.resolved_artifact and {c.artifact for c in fresh.claims} == {c.artifact for c in old.claims}:
+                fresh.resolved_artifact, fresh.resolved_by = old.resolved_artifact, old.resolved_by
+        elif old.target_id in merged.nodes:
+            merged.producer_conflicts.append(old)
+    return merged
 
 
 def _apply_catalog_declared_producers(graph: LineageGraph, fragments: list[LineageFragment]) -> None:

@@ -4,12 +4,8 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import interrupt, Command
 
 from src.agents.state import LineageState
-from src.parsers.sql_parser import SqlParser
-from src.parsers.notebook_parser import NotebookParser
-from src.parsers.dlt_parser import DltParser
-from src.parsers.adf_parser import AdfParser
-from src.parsers.uc_catalog_parser import UcCatalogParser
-from src.graph.stitcher import stitch_fragments
+from src.parsers.registry import PARSERS as _REGISTRY_PARSERS, find_parser
+from src.graph.stitcher import stitch_fragments, merge_fragments_into_graph
 from src.graph.gap_detector import detect_gaps
 from src.sme.question_generator import generate_questions
 from src.sme.email_handler import send_sme_questions
@@ -20,7 +16,7 @@ from src.catalog.publisher import get_publisher
 from config.settings import settings
 from src.llm_usage import make_usage_event
 
-_PARSERS = [SqlParser(), NotebookParser(), DltParser(), UcCatalogParser(), AdfParser()]
+_PARSERS = _REGISTRY_PARSERS  # tests may patch this name
 
 
 # ---------------------------------------------------------------------------
@@ -90,11 +86,36 @@ def detect_gaps_node(state: LineageState) -> dict:
         if (gap.gap_type, gap.node_id, gap.edge_id) in resolved_signatures:
             gap.resolved = True
     open_count = sum(1 for g in gaps if not g.resolved)
-    return {
-        "gaps": gaps,
-        "status": "gaps_detected",
-        "audit_trail": [{"step": "gap_detection", "gaps_found": len(gaps), "open": open_count, "ts": _now()}],
-    }
+    questions, closed = _sync_questions_with_gaps(state.get("sme_questions", []), gaps)
+    audit = [{"step": "gap_detection", "gaps_found": len(gaps), "open": open_count, "ts": _now()}]
+    if closed:
+        audit.append({"step": "questions_closed", "count": closed, "ts": _now()})
+    result = {"gaps": gaps, "status": "gaps_detected", "audit_trail": audit}
+    if questions:
+        result["sme_questions"] = questions
+    return result
+
+
+def _sync_questions_with_gaps(questions: list[dict], gaps: list) -> tuple[list[dict], int]:
+    """
+    Mark a question answered once its gap is gone (or resolved), and re-point
+    questions whose gap is still open at that gap's fresh id (gap ids change on
+    every detection pass, so replies must reference the current one).
+    """
+    open_by_sig = {_gap_signature(g): g for g in gaps if not g.resolved}
+    synced, closed = [], 0
+    for q in questions:
+        q = dict(q)
+        gap = open_by_sig.get((q.get("gap_type"), q.get("node_id"), q.get("edge_id")))
+        if gap is None:
+            if not q.get("answered"):
+                closed += 1
+            q["answered"] = True
+        else:
+            q["answered"] = False
+            q["gap_id"] = gap.id
+        synced.append(q)
+    return synced, closed
 
 
 def generate_sme_questions_node(state: LineageState) -> dict:
@@ -182,6 +203,94 @@ def process_responses_node(state: LineageState) -> dict:
     }
 
 
+def _gap_signature(g) -> tuple:
+    return (g.gap_type, g.node_id, g.edge_id)
+
+
+def merge_response_artifacts_node(state: LineageState) -> dict:
+    """
+    Parse lineage artifacts (scripts, notebooks, ADF/PBI JSON) that SMEs sent as
+    their reply and merge them into the existing graph. Gaps are then re-detected
+    by the next node: a gap closes only when the new lineage actually covers it.
+    """
+    responses = [r for r in state.get("sme_responses", []) if r.get("artifact")]
+    if not responses:
+        return {}
+
+    graph = state["lineage_graph"]
+    audit: list[dict] = []
+    new_fragments = []
+    for r in responses:
+        artifact, sme = r["artifact"], r.get("sme_email") or ""
+        name = artifact.get("filename", "unknown")
+        parser = find_parser(artifact) if isinstance(artifact, dict) else None
+        if parser is None:
+            audit.append({"step": "parse_response_artifact", "artifact": name, "parser": None,
+                          "warning": "no parser found", "sme": sme, "ts": _now()})
+            continue
+        try:
+            fragment = parser.parse(artifact)
+        except Exception as exc:  # a malformed upload must not kill the run
+            audit.append({"step": "parse_response_artifact", "artifact": name,
+                          "parser": type(parser).__name__, "warning": f"parse failed: {type(exc).__name__}",
+                          "sme": sme, "ts": _now()})
+            continue
+        fragment.raw_metadata["sme_supplied_by"] = sme
+        fragment.raw_metadata["gap_ids"] = [x["gap_id"] for x in responses
+                                             if x.get("gap_id") and x.get("artifact_name") == name]
+        for e in fragment.edges:
+            e.evidence = f"{e.evidence or name} (supplied by SME {sme or 'unknown'})"
+        usage = fragment.raw_metadata.get("usage_event") or make_usage_event(
+            "parse", "deterministic", "success", artifact=name,
+        )
+        usage.setdefault("artifact", name)
+        usage.setdefault("parser", type(parser).__name__)
+        audit.append({"step": "parse_response_artifact", "artifact": name,
+                      "parser": type(parser).__name__, "nodes": len(fragment.nodes),
+                      "edges": len(fragment.edges), "sme": sme, "ts": _now()})
+        audit.append(usage)
+        if not fragment.edges:
+            audit.append({"step": "parse_response_artifact", "artifact": name,
+                          "warning": "artifact yielded no lineage edges", "ts": _now()})
+            continue
+        new_fragments.append(fragment)
+
+    if not new_fragments:
+        return {"audit_trail": audit}
+
+    before = {_gap_signature(g) for g in state.get("gaps", []) if not g.resolved}
+    merged = merge_fragments_into_graph(graph, new_fragments, prior_fragments=state.get("fragments", []))
+    score_graph(merged)
+
+    after_gaps = detect_gaps(merged)
+    after = {_gap_signature(g) for g in after_gaps}
+    closed = before - after
+    audit.append({"step": "merge_response_artifacts", "artifacts": [f.artifact_name for f in new_fragments],
+                  "nodes": len(merged.nodes), "edges": len(merged.edges),
+                  "gaps_closed": len(closed), "ts": _now()})
+
+    # Named gaps that survive the merge: tell the SME what happened on the re-ask.
+    questions = [dict(q) for q in state.get("sme_questions", [])]
+    named = {x["gap_id"]: x.get("artifact_name") for x in responses if x.get("gap_id")}
+    gap_by_id = {g.id: g for g in state.get("gaps", [])}
+    for gap_id, art in named.items():
+        gap = gap_by_id.get(gap_id)
+        if gap is None or _gap_signature(gap) not in after:
+            continue
+        for q in questions:
+            if q.get("gap_id") == gap_id:
+                q["follow_up"] = f"'{art}' was parsed but did not cover this gap."
+        audit.append({"step": "artifact_gap_still_open", "gap_id": gap_id, "artifact": art, "ts": _now()})
+
+    return {
+        "lineage_graph": merged,
+        "fragments": new_fragments,
+        "sme_questions": questions,
+        "status": "artifacts_merged",
+        "audit_trail": audit,
+    }
+
+
 def score_and_finalize_node(state: LineageState) -> dict:
     scores = score_graph(state["lineage_graph"])
     return {
@@ -243,6 +352,7 @@ def build_graph(checkpointer=None):
     workflow.add_node("send_emails", send_emails_node)
     workflow.add_node("await_sme_responses", await_sme_responses_node)
     workflow.add_node("process_responses", process_responses_node)
+    workflow.add_node("merge_response_artifacts", merge_response_artifacts_node)
     workflow.add_node("score_and_finalize", score_and_finalize_node)
     workflow.add_node("generate_visuals", generate_visuals_node)
     workflow.add_node("publish_to_catalog", publish_to_catalog_node)
@@ -261,7 +371,10 @@ def build_graph(checkpointer=None):
     workflow.add_edge("generate_sme_questions", "send_emails")
     workflow.add_edge("send_emails", "await_sme_responses")
     workflow.add_edge("await_sme_responses", "process_responses")
-    workflow.add_edge("process_responses", "detect_gaps")  # skip re-stitch to preserve SME-added edges
+    # No full re-stitch (it would drop SME-added edges): artifacts SMEs sent as
+    # replies are merged incrementally, then gaps are re-detected.
+    workflow.add_edge("process_responses", "merge_response_artifacts")
+    workflow.add_edge("merge_response_artifacts", "detect_gaps")
 
     workflow.add_edge("score_and_finalize", "generate_visuals")
     workflow.add_edge("generate_visuals", END)

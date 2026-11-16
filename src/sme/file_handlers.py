@@ -201,7 +201,7 @@ def extract_text_from_file(filename: str, file_content: bytes) -> str:
     if not handler:
         raise FileHandlerError(
             f"Unsupported file type: {Path(filename).suffix}. "
-            f"Supported types: .txt, .docx, .xlsx, .pdf, .json"
+            f"Supported types: .txt, .docx, .xlsx, .pdf, .json (plus lineage artifacts: .sql, .py, .ipynb, ADF/PBI .json)"
         )
     
     return handler.extract_text(file_content)

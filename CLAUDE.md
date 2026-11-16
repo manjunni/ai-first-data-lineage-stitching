@@ -44,6 +44,8 @@ src/
 │   ├── notebook_parser.py  — .py: AST dataflow (pyspark_ast) → regex → LLM; .ipynb: nbformat + regex → LLM
 │   ├── pyspark_ast.py      — Abstract evaluator: f-strings/widgets → {placeholder} templates, helper-fn inlining, multi-parent joins
 │   ├── dlt_parser.py       — Python ast (@dlt.table) + sqlglot (LIVE TABLE) + LLM fallback
+│   ├── registry.py         — PARSERS list + find_parser(artifact), shared by the agent and the SME reply path
+│   ├── pbi_parser.py       — Power BI TMSL/model.bim (M, NativeQuery SQL, DirectQuery, ADLS, Databricks) + report datasetReference; LLM fallback
 │   ├── uc_catalog_parser.py — Unity Catalog export → table inventory nodes (no edges) for template resolution
 │   └── adf_parser.py       — ADF pipeline/dataset JSON traversal + LLM fallback; ADF = orchestrator (edge.orchestrated_by)
 ├── graph/
@@ -54,6 +56,7 @@ src/
 │   └── gap_detector.py     — 9 gap types: missing_source/target, unknown_system, unresolved_dataset_ref, low_confidence_edge, contradictory_paths, conflicting_producers, stewardship_required, isolated_subgraph
 ├── sme/
 │   ├── question_generator.py  — Template per gap type + parallel LLM enrichment
+│   ├── artifact_replies.py    — Classify reply uploads: scripts/notebooks/ADF-PBI JSON are artifacts (parsed, never executed); 5 MB cap
 │   ├── email_handler.py       — ACS grouped send, [REF:gap-id] reply parsing
 │   └── response_processor.py — LLM structured extraction + per-gap-type graph update
 ├── scoring/
@@ -71,7 +74,7 @@ src/
     └── components.py       — Mermaid renderer, status badges, workflow timeline, legend
 config/
 └── settings.py             — Pydantic Settings (all env vars)
-tests/                      — 447 tests, all passing
+tests/                      — 480 tests, all passing
 ```
 
 ---
@@ -130,6 +133,8 @@ ingest_artifacts → parse_artifacts → stitch_graph → detect_gaps
                                           score_and_finalize → generate_visuals
                                                                 → publish_to_catalog
 ```
+
+After `process_responses` a `merge_response_artifacts` node parses any artifacts SMEs sent as replies (`.sql/.py/.ipynb`, ADF/PBI/UC `.json` via `POST /runs/{id}/responses/files`), folds them into the graph with `merge_fragments_into_graph` (no full re-stitch, so SME edges survive), and `detect_gaps` re-runs: a gap closes only when the new lineage covers it. Optional `gap_ids` form field / `# REF: <gap-id>` header is audit-only; a named gap that survives gets a `follow_up` note on its question.
 
 The agent pauses at `await_sme_responses` (LangGraph `interrupt`). The FastAPI `POST /runs/{id}/responses` endpoint or the email webhook resumes it with `Command(resume=responses)`.
 
