@@ -263,3 +263,21 @@ class TestSummaryHtml:
         gaps = [Gap(gap_type="missing_source", node_id="x", description="d")]
         html = generate_summary_html(g, s, gaps=gaps)
         assert "1" in html
+
+
+def test_mermaid_edge_label_is_single_line_for_multiline_sme_answers():
+    from src.graph.models import LineageFragment, LineageNode, LineageEdge, SystemType
+    from src.graph.stitcher import stitch_fragments
+    from src.visualization.diagram_generator import generate_mermaid
+
+    a = LineageNode(name="a", system=SystemType.DATABRICKS, full_path="s.a")
+    b = LineageNode(name="b", system=SystemType.DATABRICKS, full_path="s.b")
+    raw = 'SME confirmed: {\n  "job_id": 884213,\n  "x": "a|b"\n}\n=== Sheet: k ===\n#1'
+    f = LineageFragment(artifact_name="t", artifact_type="t", nodes=[a, b], edges=[
+        LineageEdge(source_id=a.id, target_id=b.id, transformation=raw, confidence=0.95)])
+    out = generate_mermaid(stitch_fragments([f]))
+    edge_line = next(l for l in out.splitlines() if "-->" in l or ".->" in l or "==>" in l)
+    assert edge_line.count('"') == 2           # only the label's own quotes
+    assert "SME confirmed: { 'job_id': 884213" in edge_line
+    assert "\n" not in edge_line and "#" not in edge_line
+    assert not any(l.strip().startswith(("\"", "}", "===")) for l in out.splitlines())

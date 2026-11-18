@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 from collections import defaultdict
 
 from src.graph.stewardship import stewardship_required
@@ -272,16 +274,27 @@ def _display_label(node: LineageNode, needs_steward: bool = False) -> str:
     return f"{name}\n[{node.system.value}]"
 
 
+def _one_line(text: str) -> str:
+    """
+    Make free text safe inside a quoted Mermaid/DOT edge label: SME answers can
+    carry whole JSON/Excel dumps, so collapse newlines and whitespace, swap
+    double quotes (which end the quoted label) and drop characters Mermaid
+    treats as syntax or entity escapes.
+    """
+    text = re.sub(r"\s+", " ", text).strip()
+    return text.replace('"', "'").replace("#", "").replace("|", "/")
+
+
 def _edge_label(edge: LineageEdge, is_gap: bool, is_contested: bool = False) -> str:
     """Short edge label: transformation (truncated) + confidence %."""
     parts = []
     if edge.transformation:
-        t = edge.transformation
+        t = _one_line(edge.transformation)
         parts.append(t[:40] + "…" if len(t) > 40 else t)
     if edge.orchestrated_by:
         # "adf:pl_x/nb_silver_pos_sales" → "⚙ ADF nb_silver_pos_sales"
         engine, _, rest = edge.orchestrated_by.partition(":")
-        parts.append(f"⚙ {engine.upper()} {rest.rsplit('/', 1)[-1]}")
+        parts.append(f"⚙ {engine.upper()} {_one_line(rest.rsplit('/', 1)[-1])}")
     parts.append(f"{edge.confidence:.0%}")
     if is_contested:
         parts.append("⚡ conflict")
