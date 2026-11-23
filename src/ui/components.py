@@ -184,6 +184,7 @@ def render_system_legend() -> None:
             f'padding:4px;border-radius:4px;font-size:12px">{system.upper()}</div>',
             unsafe_allow_html=True,
         )
+    st.caption("┄┄ grey dashed line without arrowhead = Power BI table relationship (a link, not data flow)")
 
 
 # ---------------------------------------------------------------------------

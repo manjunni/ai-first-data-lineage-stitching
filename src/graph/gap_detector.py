@@ -221,7 +221,7 @@ def _low_confidence_edges(graph: LineageGraph) -> list[Gap]:
     should be confirmed by an SME before being published to the catalog.
     """
     gaps = []
-    for edge in graph.edges:
+    for edge in graph.data_flow_edges():
         if edge.confidence < _LOW_CONFIDENCE:
             boundary_note = f" (crosses {edge.system_boundary})" if edge.system_boundary else ""
             src = graph.nodes.get(edge.source_id)
@@ -248,7 +248,7 @@ def _contradictory_paths(graph: LineageGraph) -> list[Gap]:
     """
     # Group edges by (source_id, target_id)
     seen: dict[tuple[str, str], list[LineageEdge]] = {}
-    for edge in graph.edges:
+    for edge in graph.data_flow_edges():
         key = (edge.source_id, edge.target_id)
         seen.setdefault(key, []).append(edge)
 

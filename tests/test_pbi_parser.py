@@ -77,3 +77,23 @@ def test_no_edges_falls_back_to_llm_failure_is_empty():
         frag = _parse(empty)
     assert frag.edges == []
     assert frag.raw_metadata["usage_event"]["outcome"] == "failed"
+
+
+def test_databricks_catalog_option_gives_three_part_name_and_merges_with_sql_node():
+    """Catalog comes from Databricks.Catalogs(..., [Catalog="x"]), not a Kind navigation step."""
+    from src.parsers.sql_parser import SqlParser
+    from src.graph.stitcher import stitch_fragments
+    m = ('let Source = Databricks.Catalogs("host", "/sql/1.0/warehouses/w", '
+         '[Catalog="action_prod", Database="mart", EnableAutomaticProxyDiscovery=false]), '
+         'Schema = Source{[Name="mart",Kind="Schema"]}[Data], '
+         'Tbl = Schema{[Name="kpi_net_sales_store_week",Kind="View"]}[Data] in Tbl')
+    model = {"name": "Store Weekly Performance", "compatibilityLevel": 1550, "model": {"tables": [
+        {"name": "KPI Net Sales", "partitions": [{"source": {"type": "m", "expression": m}}]}]}}
+    pbi = _parse(model)
+    assert "action_prod.mart.kpi_net_sales_store_week" in {n.full_path for n in pbi.nodes}
+
+    sql = SqlParser().parse({"filename": "mart.sql", "content":
+        "CREATE OR REPLACE VIEW action_prod.mart.kpi_net_sales_store_week AS "
+        "SELECT * FROM action_prod.gold.fact_store_week_sales"})
+    g = stitch_fragments([sql, pbi])
+    assert sum(n.full_path.endswith("kpi_net_sales_store_week") for n in g.nodes.values()) == 1

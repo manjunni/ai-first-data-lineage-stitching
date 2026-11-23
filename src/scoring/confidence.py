@@ -40,7 +40,7 @@ def score_graph(graph: LineageGraph) -> dict[str, float]:
     scores: dict[str, float] = {}
     contested = graph.contested_edge_ids()
 
-    for edge in graph.edges:
+    for edge in graph.data_flow_edges():
         score = _score_edge(edge, graph)
         if edge.id in contested and not edge.sme_approved_by:
             score = round(max(0.0, score + _PENALTY_CONTESTED), 2)
@@ -77,7 +77,7 @@ def graph_confidence_summary(
     pending_review = 0
     rejected_edges = 0
 
-    for edge in graph.edges:
+    for edge in graph.data_flow_edges():
         if edge.review_status == "rejected":
             rejected_edges += 1
         elif edge.review_status == "pending":

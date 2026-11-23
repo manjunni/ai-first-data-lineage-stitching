@@ -116,6 +116,7 @@ def stitch_fragments(
     # Pass 1b: merge nodes that address the same ADLS location in different
     # shapes (ADF dataset fileSystem+folderPath vs notebook abfss:// URL).
     _merge_storage_locations(graph, path_to_id)
+    _merge_bi_aliases(graph, path_to_id)
 
     # Which canonical nodes are evidenced by something other than a catalog
     # inventory export (used to drop unconnected catalog-only tables later).
@@ -129,7 +130,7 @@ def stitch_fragments(
 
     # Pass 2: remap edge endpoints to canonical ids, deduplicate edges
     # edge key: (canonical_source_id, canonical_target_id)
-    best_edge: dict[tuple[str, str], LineageEdge] = {}
+    best_edge: dict[tuple[str, str, str], LineageEdge] = {}
 
     for fragment in fragments:
         # Build per-fragment id → canonical id map
@@ -147,7 +148,7 @@ def stitch_fragments(
             if src_id not in graph.nodes or tgt_id not in graph.nodes:
                 continue
 
-            key = (src_id, tgt_id)
+            key = (src_id, tgt_id, edge.kind)
             canonical = edge.model_copy(update={"source_id": src_id, "target_id": tgt_id})
             if frag_orch and not canonical.orchestrated_by:
                 canonical.orchestrated_by = frag_orch
@@ -364,6 +365,30 @@ def _merge_storage_locations(graph: LineageGraph, path_to_id: dict[str, str]) ->
             keep.name = dataset.name
             loc = adls_display_name(keep.full_path)
             keep.description = f"{loc} (ADF dataset {dataset.name})"
+
+
+def _merge_bi_aliases(graph: LineageGraph, path_to_id: dict[str, str]) -> None:
+    """
+    Merge a BI node created by name only (e.g. an SME answer naming "Net Sales")
+    into the Power BI parser's ``pbi://`` node with the same name. Only when the
+    ``pbi://`` match is unique — ambiguous names stay separate.
+    """
+    pbi_by_name: dict[str, list[LineageNode]] = {}
+    for n in graph.nodes.values():
+        if n.system == SystemType.BI and n.full_path.startswith("pbi://"):
+            pbi_by_name.setdefault(n.name.strip().lower(), []).append(n)
+    for n in list(graph.nodes.values()):
+        if n.system != SystemType.BI or n.full_path.startswith("pbi://"):
+            continue
+        candidates = pbi_by_name.get(n.name.strip().lower(), [])
+        if len(candidates) != 1:
+            continue
+        keep = candidates[0]
+        _merge_node_metadata(keep, n)
+        for p, i in list(path_to_id.items()):
+            if i == n.id:
+                path_to_id[p] = keep.id
+        del graph.nodes[n.id]
 
 
 def _notebook_key(path: str | None) -> str | None:
@@ -595,7 +620,7 @@ def to_networkx(graph: LineageGraph) -> nx.DiGraph:
     G = nx.DiGraph()
     for node_id, node in graph.nodes.items():
         G.add_node(node_id, **node.model_dump())
-    for edge in graph.edges:
+    for edge in graph.data_flow_edges():
         # Guard: only add edges whose endpoints are present
         if edge.source_id in graph.nodes and edge.target_id in graph.nodes:
             G.add_edge(edge.source_id, edge.target_id, **edge.model_dump())

@@ -8,6 +8,7 @@ from src.graph.stewardship import stewardship_required
 from src.graph.models import LineageGraph, LineageNode, LineageEdge, ConfidenceLevel, SystemType, Gap
 
 _ADF_NS = "adf://"
+_RELATIONSHIP_COLOUR = "#8A8A8A"
 
 # ---------------------------------------------------------------------------
 # Colour palettes
@@ -193,7 +194,8 @@ def generate_graphviz_dot(
         src = _safe_id(edge.source_id)
         tgt = _safe_id(edge.target_id)
         label = _edge_label(edge, edge.id in gap_edge_ids, edge.id in contested).replace('"', "'")
-        colour = "#FF3333" if edge.id in gap_edge_ids else _EDGE_COLOUR[edge.confidence_level]
+        colour = (_RELATIONSHIP_COLOUR if edge.kind == "relationship"
+                  else "#FF3333" if edge.id in gap_edge_ids else _EDGE_COLOUR[edge.confidence_level])
         dot_style = _dot_edge_style(edge, edge.id in gap_edge_ids)
         lines.append(
             f'    {src} -> {tgt} [label="{label}", color="{colour}", {dot_style}];'
@@ -287,6 +289,8 @@ def _one_line(text: str) -> str:
 
 def _edge_label(edge: LineageEdge, is_gap: bool, is_contested: bool = False) -> str:
     """Short edge label: transformation (truncated) + confidence %."""
+    if edge.kind == "relationship":
+        return _one_line(edge.transformation or "relationship")
     parts = []
     if edge.transformation:
         t = _one_line(edge.transformation)
@@ -305,6 +309,8 @@ def _edge_label(edge: LineageEdge, is_gap: bool, is_contested: bool = False) -> 
 
 def _mermaid_arrow(edge: LineageEdge) -> str:
     """Return the Mermaid arrow syntax appropriate for the confidence level."""
+    if edge.kind == "relationship":
+        return "-.-"   # dashed, no arrowhead: a link, not a flow
     match edge.confidence_level:
         case ConfidenceLevel.CONFIRMED | ConfidenceLevel.HIGH:
             return "-->"
@@ -315,12 +321,16 @@ def _mermaid_arrow(edge: LineageEdge) -> str:
 
 
 def _mermaid_link_style(index: int, edge: LineageEdge, is_gap: bool) -> str:
+    if edge.kind == "relationship":
+        return f"    linkStyle {index} stroke:{_RELATIONSHIP_COLOUR},stroke-width:1px"
     colour = "#FF3333" if is_gap else _EDGE_COLOUR[edge.confidence_level]
     width = "3px" if is_gap or edge.confidence_level == ConfidenceLevel.CONFIRMED else "2px"
     return f"    linkStyle {index} stroke:{colour},stroke-width:{width}"
 
 
 def _dot_edge_style(edge: LineageEdge, is_gap: bool) -> str:
+    if edge.kind == "relationship":
+        return "style=dashed dir=none"
     if is_gap:
         return 'style=bold penwidth=2'
     match edge.confidence_level:

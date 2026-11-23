@@ -46,6 +46,11 @@ class LineageEdge(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     source_id: str
     target_id: str
+    # "data_flow" (default) or "relationship" — a semantic link between two BI
+    # tables (e.g. Power BI model relationships). Relationships are shown on the
+    # map but are not lineage: they are excluded from gap detection, scoring and
+    # catalog publishing.
+    kind: str = "data_flow"
     transformation: Optional[str] = None
     system_boundary: Optional[str] = None  # e.g. "ADLS→Databricks"
     # Orchestrator that runs the step producing this edge, e.g.
@@ -106,6 +111,10 @@ class LineageGraph(BaseModel):
 
     def open_conflicts(self) -> list[ProducerConflict]:
         return [c for c in self.producer_conflicts if not c.resolved_artifact]
+
+    def data_flow_edges(self) -> list[LineageEdge]:
+        """Edges that represent data movement (everything except relationships)."""
+        return [e for e in self.edges if e.kind != "relationship"]
 
     def contested_edge_ids(self) -> set[str]:
         """Edges into a target whose producer is still disputed."""

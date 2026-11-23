@@ -624,6 +624,14 @@ def _find_or_create_node(path: str, system: SystemType, graph: LineageGraph) -> 
     for node in graph.nodes.values():
         if node.full_path == path:
             return node
+    if system == SystemType.BI:
+        # A BI object named in an answer ("Net Sales") is the Power BI parser's
+        # pbi:// node when exactly one has that name — don't create a twin.
+        twins = [n for n in graph.nodes.values()
+                 if n.system == SystemType.BI and n.full_path.startswith("pbi://")
+                 and n.name.strip().lower() == path.strip().lower()]
+        if len(twins) == 1:
+            return twins[0]
     node = LineageNode(
         id=str(uuid.uuid4()),
         name=path.split("/")[-1].split(".")[-1],

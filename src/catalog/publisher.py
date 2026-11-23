@@ -118,7 +118,7 @@ class AlationPublisher(CatalogPublisher):
             catalog=self.catalog_name,
             run_id=run_id,
             nodes_published=len(graph.nodes),
-            edges_published=sum(e.review_status != "rejected" for e in graph.edges),
+            edges_published=sum(e.review_status != "rejected" for e in graph.data_flow_edges()),
             payload=payload,
         )
 
@@ -188,7 +188,7 @@ class CollibraPublisher(CatalogPublisher):
             catalog=self.catalog_name,
             run_id=run_id,
             nodes_published=len(graph.nodes),
-            edges_published=sum(e.review_status != "rejected" for e in graph.edges),
+            edges_published=sum(e.review_status != "rejected" for e in graph.data_flow_edges()),
             payload=payload,
         )
 
@@ -278,7 +278,7 @@ class DryRunPublisher(CatalogPublisher):
             catalog=f"dry_run:{self.target_catalog}",
             run_id=run_id,
             nodes_published=len(graph.nodes),
-            edges_published=sum(e.review_status != "rejected" for e in graph.edges),
+            edges_published=sum(e.review_status != "rejected" for e in graph.data_flow_edges()),
             payload=payload,
         )
 
@@ -315,7 +315,7 @@ def _graph_to_alation_payload(graph: LineageGraph, run_id: str) -> dict:
     lineage_items = []
     stewardship = _stewardship_by_node(graph)
 
-    for edge in graph.edges:
+    for edge in graph.data_flow_edges():
         if edge.review_status == "rejected":
             continue
         src = graph.nodes.get(edge.source_id)
@@ -349,7 +349,7 @@ def _graph_to_alation_payload(graph: LineageGraph, run_id: str) -> dict:
     return {
         "run_id": run_id,
         "node_count": len(graph.nodes),
-        "edge_count": sum(e.review_status != "rejected" for e in graph.edges),
+        "edge_count": sum(e.review_status != "rejected" for e in graph.data_flow_edges()),
         "lineage": lineage_items,
     }
 
@@ -384,7 +384,7 @@ def _stewardship_by_node(graph: LineageGraph) -> dict[str, dict]:
         if node.system != SystemType.EXTERNAL:
             continue
         attested = any(
-            e.sme_approved_by for e in graph.edges if e.source_id == node.id
+            e.sme_approved_by for e in graph.data_flow_edges() if e.source_id == node.id
         )
         out[node.id] = {"stewardship_status": "attested" if attested else "declared_external"}
     return out
@@ -431,7 +431,7 @@ def _graph_to_collibra_payload(graph: LineageGraph, run_id: str) -> dict:
     }
 
     relations = []
-    for edge in graph.edges:
+    for edge in graph.data_flow_edges():
         if edge.review_status == "rejected":
             continue
         src_ext = node_to_ext.get(edge.source_id)

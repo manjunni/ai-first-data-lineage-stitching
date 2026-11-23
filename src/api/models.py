@@ -59,6 +59,7 @@ class EdgeResponse(BaseModel):
     id: str
     source_id: str
     target_id: str
+    kind: str = "data_flow"
     transformation: Optional[str]
     system_boundary: Optional[str]
     confidence: float

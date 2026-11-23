@@ -45,7 +45,7 @@ src/
 │   ├── pyspark_ast.py      — Abstract evaluator: f-strings/widgets → {placeholder} templates, helper-fn inlining, multi-parent joins
 │   ├── dlt_parser.py       — Python ast (@dlt.table) + sqlglot (LIVE TABLE) + LLM fallback
 │   ├── registry.py         — PARSERS list + find_parser(artifact), shared by the agent and the SME reply path
-│   ├── pbi_parser.py       — Power BI TMSL/model.bim (M, NativeQuery SQL, DirectQuery, ADLS, Databricks) + report datasetReference; LLM fallback
+│   ├── pbi_parser.py       — Power BI model JSON: sources (M, NativeQuery SQL, DirectQuery, ADLS, Databricks 3-part names), derived tables, measures (DAX), reports, relationships (`edge.kind="relationship"`); LLM fallback
 │   ├── uc_catalog_parser.py — Unity Catalog export → table inventory nodes (no edges) for template resolution
 │   └── adf_parser.py       — ADF pipeline/dataset JSON traversal + LLM fallback; ADF = orchestrator (edge.orchestrated_by)
 ├── graph/
@@ -74,7 +74,7 @@ src/
     └── components.py       — Mermaid renderer, status badges, workflow timeline, legend
 config/
 └── settings.py             — Pydantic Settings (all env vars)
-tests/                      — 480 tests, all passing
+tests/                      — 493 tests, all passing
 ```
 
 ---
@@ -153,6 +153,7 @@ The agent pauses at `await_sme_responses` (LangGraph `interrupt`). The FastAPI `
 - **LLM as fallback, not primary** — every parser tries a deterministic path first; LLM activates only when that fails or yields no edges.
 
 ### Stitcher
+- **Relationship edges** — `LineageEdge.kind` is `data_flow` (default) or `relationship` (Power BI table joins). Relationships are drawn dashed with no arrowhead and excluded from `to_networkx`, gap detection, confidence scoring and catalog payloads (`graph.data_flow_edges()`), so they can never form a lineage cycle. BI nodes named only by an SME ("Net Sales") merge into the unique `pbi://` node of the same name.
 - **Two-pass merge**: Pass 1 builds the canonical `full_path → node_id` registry and merges metadata (UNKNOWN system is upgraded when a richer fragment arrives). Pass 2 remaps edge endpoints and deduplicates by `(source_id, target_id)` — the higher-confidence edge wins.
 - **Dangling edge removal**: edges whose endpoints aren't in the node registry are silently dropped rather than crashing at graph traversal time.
 
