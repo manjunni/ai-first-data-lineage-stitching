@@ -253,6 +253,7 @@ def get_lineage(run_id: str):
     edges = [
         EdgeResponse(
             id=e.id, source_id=e.source_id, target_id=e.target_id, kind=e.kind,
+            opaque_calls=[c for c in e.opaque_calls if c not in e.opaque_resolved],
             transformation=e.transformation, system_boundary=e.system_boundary,
             confidence=e.confidence, confidence_level=e.confidence_level.value,
             evidence=e.evidence, sme_approved_by=e.sme_approved_by,

@@ -26,6 +26,7 @@ _BASE_BY_EVIDENCE: list[tuple[str, float]] = [
 _PENALTY_CROSS_SYSTEM   = -0.05   # edge crosses a system boundary, not yet SME-confirmed
 _PENALTY_UNKNOWN_NODE   = -0.10   # source or target has UNKNOWN system type
 _PENALTY_ADF_UNRESOLVED = -0.15   # source or target still has adf:// placeholder path
+_PENALTY_OPAQUE         = -0.10   # edge built through helper code we cannot see
 _PENALTY_CONTESTED      = -0.20   # target written by >1 artifact, live producer unknown
 
 _ADF_NS = "adf://"
@@ -137,6 +138,9 @@ def _base_from_evidence(edge: LineageEdge) -> float:
 
 def _apply_penalties(base: float, edge: LineageEdge, graph: LineageGraph) -> float:
     """Apply graph-aware adjustments to the base score."""
+    if graph.unresolved_opaque(edge) and not edge.sme_approved_by:
+        base += _PENALTY_OPAQUE
+
     # Cross-system boundary not yet SME-confirmed
     if edge.system_boundary and not edge.sme_approved_by:
         base += _PENALTY_CROSS_SYSTEM

@@ -6,7 +6,7 @@ import uuid
 import networkx as nx
 
 from src.graph.models import (
-    LineageFragment, LineageGraph, LineageNode, LineageEdge, SystemType,
+    LineageFragment, LineageGraph, LineageNode, LineageEdge, SystemType, ConfidenceLevel,
     ProducerClaim, ProducerConflict,
 )
 from src.graph.paths import (
@@ -159,20 +159,32 @@ def stitch_fragments(
             if existing is None:
                 best_edge[key] = canonical
             else:
+                # A re-read with the helper source supersedes guesses made while
+                # the helper was unseen.
+                if existing.opaque_calls and not canonical.opaque_calls:
+                    existing.column_mappings = [m for m in existing.column_mappings
+                                                if "unverified origin" not in (m.evidence or "")]
                 merged = _merge_column_mappings([existing, canonical])
                 producers = _union(existing.produced_by, canonical.produced_by)
                 # Different artifacts run under different orchestrators: an
                 # edge only carries a tag when every producer agrees on it.
                 orch = existing.orchestrated_by if existing.orchestrated_by == canonical.orchestrated_by else None
+                # An opaque helper stays opaque only while every duplicate still
+                # calls it (a re-parse with the helper source supersedes it);
+                # SME explanations accumulate.
+                resolved = _union(existing.opaque_resolved, canonical.opaque_resolved)
+                opaque = [o for o in existing.opaque_calls if o in canonical.opaque_calls]
                 if canonical.confidence > existing.confidence:
                     canonical.column_mappings = merged
                     canonical.produced_by = producers
                     canonical.orchestrated_by = orch
+                    canonical.opaque_calls, canonical.opaque_resolved = opaque, resolved
                     best_edge[key] = canonical
                 else:
                     existing.column_mappings = merged
                     existing.produced_by = producers
                     existing.orchestrated_by = orch
+                    existing.opaque_calls, existing.opaque_resolved = opaque, resolved
 
     graph.edges = list(best_edge.values())
 
@@ -186,6 +198,7 @@ def stitch_fragments(
     graph.producer_conflicts = _detect_producer_conflicts(
         graph, [*context, *fragments], orchestration_by_fragment,
     )
+    _verify_column_mappings(graph)
     _annotate_system_boundaries(graph)
     return graph
 
@@ -215,6 +228,7 @@ def merge_fragments_into_graph(
         raw_metadata={"graph_snapshot": True},
     )
     merged = stitch_fragments([snapshot, *new_fragments], context_fragments=prior_fragments)
+    merged.helper_modules = dict(graph.helper_modules)
 
     # Keep earlier conflict records (resolved ones are audit history; their stale
     # edges are already gone from the snapshot, so they are not re-detected).
@@ -576,6 +590,33 @@ def _drop_unconnected_catalog_nodes(graph: LineageGraph, evidenced_ids: set[str]
             del graph.nodes[nid]
 
 
+def _verify_column_mappings(graph: LineageGraph) -> None:
+    """
+    Check parsed column mappings against the source table's known schema (Unity
+    Catalog export): a column the table has is confirmed; an ambiguous or
+    unverified one it lacks is dropped (it came from another table or from a
+    helper). Mappings on tables with no known schema are left as parsed.
+    """
+    for edge in graph.data_flow_edges():
+        src = graph.nodes.get(edge.source_id)
+        if not edge.column_mappings or src is None or not src.columns:
+            continue
+        known = {c.lower() for c in src.columns}
+        kept = []
+        for m in edge.column_mappings:
+            ev = (m.evidence or "")
+            soft = "ambiguous source" in ev or "unverified origin" in ev
+            if m.source_column.lower() in known:
+                if soft:
+                    m.confidence = max(m.confidence, 0.90)
+                    m.confidence_level = ConfidenceLevel.HIGH
+                    m.evidence = ev.split(" (")[0] + " (confirmed by Unity Catalog schema)"
+                kept.append(m)
+            elif not soft:
+                kept.append(m)
+        edge.column_mappings = kept
+
+
 def _merge_node_metadata(existing: LineageNode, incoming: LineageNode) -> None:
     """
     Update an existing node with richer metadata from a later fragment.
@@ -591,6 +632,8 @@ def _merge_node_metadata(existing: LineageNode, incoming: LineageNode) -> None:
         existing.description = incoming.description
     if not existing.owner and incoming.owner:
         existing.owner = incoming.owner
+    if not existing.columns and incoming.columns:
+        existing.columns = list(incoming.columns)
 
 
 def _annotate_system_boundaries(graph: LineageGraph) -> None:

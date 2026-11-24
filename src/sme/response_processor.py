@@ -118,6 +118,15 @@ def apply_responses_to_graph(
             gap.resolved = bool(producer)
             continue
 
+        if gap.gap_type == "opaque_transformation":
+            # Table names are read from the reply deterministically — no LLM needed.
+            gap.resolved = _handle_opaque_transformation(gap, graph, sme_email, raw_answer)
+            if usage_callback:
+                usage_callback(make_usage_event(
+                    "sme_response_processing", "deterministic", "success", gap_id=gap.id,
+                ))
+            continue
+
         if gap.gap_type == "conflicting_producers":
             # Matched deterministically against the known claims — no LLM needed.
             # Stays open (and is asked again) if the reply names no single producer.
@@ -555,6 +564,49 @@ def _handle_conflicting_producers(
         })
         kept.append(e)
     graph.edges = kept
+
+
+_TABLE_NAME_RE = re.compile(r"\b[A-Za-z_]\w*\.[A-Za-z_]\w*\.[A-Za-z_]\w*\b")
+_NO_EXTRA_INPUT_RE = re.compile(
+    r"\b(?:no\s+(?:extra|additional|other|further)\s+(?:input|table|source)s?"
+    r"|(?:does\s*n.?t|does\s+not|do\s*n.?t|do\s+not)\s+read\s+(?:any|other)"
+    r"|column[- ]?(?:level|only)\s+(?:logic|only)?|pure\s+column)",
+    re.IGNORECASE,
+)
+
+
+def _handle_opaque_transformation(
+    gap: Gap, graph: LineageGraph, sme_email: str, raw_answer: str,
+) -> bool:
+    """
+    SME explained what the helper functions read. Three-part table names in the
+    reply become SME-confirmed source edges into the target; helpers named in the
+    reply (or all of them when none is named) are marked explained. "No extra
+    inputs" explains them without new edges; anything else keeps the gap open.
+    """
+    target = graph.nodes.get(gap.node_id or "")
+    if target is None:
+        return False
+    text = raw_answer or ""
+    tables = [t for t in dict.fromkeys(_TABLE_NAME_RE.findall(text)) if t != target.full_path]
+    if not tables and not _NO_EXTRA_INPUT_RE.search(text):
+        return False
+
+    for path in tables:
+        src = _find_or_create_node(path, SystemType.DATABRICKS, graph)
+        _add_sme_edge(src, target, graph, sme_email,
+                      transformation=f"SME confirmed helper input: {path}")
+
+    lowered = text.lower()
+    into = [e for e in graph.data_flow_edges() if e.target_id == target.id]
+    open_names = {c for e in into for c in graph.unresolved_opaque(e)}
+    named = {c for c in open_names if c.rsplit(".", 1)[-1].lower() in lowered}
+    explained = named or open_names
+    for e in into:
+        for c in e.opaque_calls:
+            if c in explained and c not in e.opaque_resolved:
+                e.opaque_resolved.append(c)
+    return not any(graph.unresolved_opaque(e) for e in into)
 
 
 _HANDLERS = {

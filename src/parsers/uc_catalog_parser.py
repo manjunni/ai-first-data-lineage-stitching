@@ -52,6 +52,7 @@ class UcCatalogParser(BaseParser):
                 full_path=full_name,
                 description=t.get("comment") or None,
                 owner=t.get("owner") or None,
+                columns=[c["name"] for c in t.get("columns") or [] if isinstance(c, dict) and c.get("name")],
             ))
             if t.get("last_write"):
                 last_writes[full_name] = t["last_write"]

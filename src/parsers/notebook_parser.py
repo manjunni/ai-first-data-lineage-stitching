@@ -477,7 +477,7 @@ def _join_logical_lines(source: str) -> list[str]:
 # Plain Python file parser (non-.ipynb Databricks scripts)
 # ---------------------------------------------------------------------------
 
-def _parse_python_file(content: str, filename: str) -> LineageFragment:
+def _parse_python_file(content: str, filename: str, helpers: dict | None = None) -> LineageFragment:
     """
     Parse a .py Databricks script. The AST dataflow evaluator runs first (it
     resolves f-strings, widgets, helper functions and multi-parent joins); the
@@ -485,7 +485,7 @@ def _parse_python_file(content: str, filename: str) -> LineageFragment:
     """
     regex_frag = _parse_python_file_regex(content, filename)
     try:
-        fragment = _parse_python_file_ast(content, filename)
+        fragment = _parse_python_file_ast(content, filename, helpers)
     except SyntaxError:
         fragment = None
     nb_path = notebook_path_from_header(content)
@@ -503,16 +503,51 @@ def _parse_python_file(content: str, filename: str) -> LineageFragment:
     ast_ids = {n.id: n.full_path for n in fragment.nodes}
     for e in fragment.edges:
         maps = regex_maps.get((ast_ids[e.source_id], ast_ids[e.target_id]))
-        if maps:
+        if maps and not e.column_mappings:
             e.column_mappings = maps
     fragment.raw_metadata["notebook_path"] = nb_path
     return fragment
 
 
-def _parse_python_file_ast(content: str, filename: str) -> LineageFragment:
+AMBIGUOUS_SOURCE = "ambiguous source"
+UNVERIFIED_ORIGIN = "unverified origin"
+
+
+def _column_mappings(df, src: str, filename: str) -> list[ColumnMapping]:
+    """Column-level lineage from ``src`` into the written DataFrame.
+
+    Exact origins score high; a column that could come from any of several
+    unselected sources is "ambiguous" and one produced downstream of an unseen
+    helper is "unverified" — the stitcher confirms or drops both against the
+    Unity Catalog schema of the source table.
+    """
+    out: list[ColumnMapping] = []
+    for target_col, cd in df.cols.items():
+        for o in cd.origins:
+            if o.src != src:
+                continue
+            if not o.verified:
+                conf, note = 0.40, UNVERIFIED_ORIGIN + ": an unexplained helper may produce this column"
+            elif not o.exact:
+                conf, note = 0.75, AMBIGUOUS_SOURCE + ": column read from one of several unselected tables"
+            else:
+                conf, note = 0.90, ""
+            out.append(ColumnMapping(
+                source_column=o.col,
+                target_column=target_col,
+                transformation=cd.expr,
+                confidence=conf,
+                confidence_level=ConfidenceLevel.HIGH if conf >= 0.85 else (
+                    ConfidenceLevel.MEDIUM if conf >= 0.60 else ConfidenceLevel.LOW),
+                evidence=f"parsed from {filename} via python ast" + (f" ({note})" if note else ""),
+            ))
+    return out
+
+
+def _parse_python_file_ast(content: str, filename: str, helpers: dict | None = None) -> LineageFragment:
     fragment = LineageFragment(artifact_name=filename, artifact_type="notebook")
     node_registry: dict[str, LineageNode] = {}
-    result = evaluate_python(content)
+    result = evaluate_python(content, helpers)
 
     for sql_text in result.sql_texts:
         _absorb_sql(sql_text, filename, fragment, node_registry)
@@ -523,7 +558,7 @@ def _parse_python_file_ast(content: str, filename: str) -> LineageFragment:
         ops = [op for op in w.df.ops]
         transform = _summarise_ops(ops) if ops else "spark transformation"
         if w.df.opaque:
-            transform += f"; opaque: {', '.join(dict.fromkeys(w.df.opaque))}"
+            transform += "; opaque: " + ", ".join(dict.fromkeys(o.rsplit(".", 1)[-1] for o in w.df.opaque))
         for src in w.df.sources:
             src_path = _normalise_dynamic_path(src)
             if src_path == tgt_path:
@@ -536,7 +571,9 @@ def _parse_python_file_ast(content: str, filename: str) -> LineageFragment:
             fragment.edges.append(LineageEdge(
                 source_id=src_node.id,
                 target_id=tgt_node.id,
+                column_mappings=_column_mappings(w.df, src, filename),
                 transformation=transform,
+                opaque_calls=list(dict.fromkeys(w.df.opaque)),
                 confidence=0.70 if dynamic else 0.90,
                 confidence_level=ConfidenceLevel.MEDIUM if dynamic else ConfidenceLevel.HIGH,
                 evidence=evidence,

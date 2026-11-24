@@ -42,7 +42,7 @@ src/
 │   ├── base_parser.py      — BaseParser abstract interface
 │   ├── sql_parser.py       — sqlglot AST → LineageFragment + LLM fallback
 │   ├── notebook_parser.py  — .py: AST dataflow (pyspark_ast) → regex → LLM; .ipynb: nbformat + regex → LLM
-│   ├── pyspark_ast.py      — Abstract evaluator: f-strings/widgets → {placeholder} templates, helper-fn inlining, multi-parent joins
+│   ├── pyspark_ast.py      — Abstract evaluator: f-strings/widgets → {placeholder} templates, helper-fn inlining, multi-parent joins, column-level lineage (select/withColumn/rename/USING-join keys → `ColumnMapping`s)
 │   ├── dlt_parser.py       — Python ast (@dlt.table) + sqlglot (LIVE TABLE) + LLM fallback
 │   ├── registry.py         — PARSERS list + find_parser(artifact), shared by the agent and the SME reply path
 │   ├── pbi_parser.py       — Power BI model JSON: sources (M, NativeQuery SQL, DirectQuery, ADLS, Databricks 3-part names), derived tables, measures (DAX), reports, relationships (`edge.kind="relationship"`); LLM fallback
@@ -53,7 +53,7 @@ src/
 │   ├── paths.py            — ADLS location keys (abfss URL ≡ ADF fileSystem/folderPath), partition stripping
 │   ├── stitcher.py         — Merge by full_path + ADLS location, template expansion, ADF orchestration tagging, boundary annotation
 │   ├── stewardship.py      — External producer nodes (ext://), declared-producer parsing, stewardship_required(graph)
-│   └── gap_detector.py     — 9 gap types: missing_source/target, unknown_system, unresolved_dataset_ref, low_confidence_edge, contradictory_paths, conflicting_producers, stewardship_required, isolated_subgraph
+│   └── gap_detector.py     — 10 gap types: missing_source/target, unknown_system, unresolved_dataset_ref, low_confidence_edge, contradictory_paths, conflicting_producers, stewardship_required, opaque_transformation, isolated_subgraph
 ├── sme/
 │   ├── question_generator.py  — Template per gap type + parallel LLM enrichment
 │   ├── artifact_replies.py    — Classify reply uploads: scripts/notebooks/ADF-PBI JSON are artifacts (parsed, never executed); 5 MB cap
@@ -74,7 +74,7 @@ src/
     └── components.py       — Mermaid renderer, status badges, workflow timeline, legend
 config/
 └── settings.py             — Pydantic Settings (all env vars)
-tests/                      — 493 tests, all passing
+tests/                      — 508 tests, all passing
 ```
 
 ---
@@ -153,6 +153,8 @@ The agent pauses at `await_sme_responses` (LangGraph `interrupt`). The FastAPI `
 - **LLM as fallback, not primary** — every parser tries a deterministic path first; LLM activates only when that fails or yields no edges.
 
 ### Stitcher
+- **Column lineage** — `pyspark_ast` tracks, per DataFrame, which source columns each derived column reads (`DF.cols`, `Origin`); columns read from several unselected tables are *ambiguous* (0.75) and columns downstream of an unseen helper are *unverified* (0.40). `_verify_column_mappings` (stitcher) confirms them against the source node's Unity Catalog `columns` (→ 0.90) or drops them when the table lacks the column; tables with no known schema keep them as parsed. A re-read with a supplied helper module replaces the guesses.
+- **Opaque helpers** — a call to a function imported from a module that was never uploaded (`from fin_utils.vat import strip_vat`) is recorded on the edge as `opaque_calls` (platform/stdlib imports and `display`/`print` are ignored). `detect_gaps` raises one `opaque_transformation` gap per target, and edges with unexplained helpers take a −0.10 penalty. It closes when the SME uploads the helper module (a `.py` with functions and no writes: stored in `graph.helper_modules`, then every uploaded script that calls it is re-evaluated with the helper inlined, so its hidden `spark.table(...)` reads become real sources) or replies with the table names (`opaque_resolved`).
 - **Relationship edges** — `LineageEdge.kind` is `data_flow` (default) or `relationship` (Power BI table joins). Relationships are drawn dashed with no arrowhead and excluded from `to_networkx`, gap detection, confidence scoring and catalog payloads (`graph.data_flow_edges()`), so they can never form a lineage cycle. BI nodes named only by an SME ("Net Sales") merge into the unique `pbi://` node of the same name.
 - **Two-pass merge**: Pass 1 builds the canonical `full_path → node_id` registry and merges metadata (UNKNOWN system is upgraded when a richer fragment arrives). Pass 2 remaps edge endpoints and deduplicates by `(source_id, target_id)` — the higher-confidence edge wins.
 - **Dangling edge removal**: edges whose endpoints aren't in the node registry are silently dropped rather than crashing at graph traversal time.

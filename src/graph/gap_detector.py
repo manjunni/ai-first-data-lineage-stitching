@@ -26,6 +26,8 @@ def detect_gaps(graph: LineageGraph) -> list[Gap]:
     - low_confidence_edge:    edge (especially cross-system) with confidence < threshold
     - contradictory_paths:    two edges with the same (source, target) pair but
                               different transformation descriptions
+    - opaque_transformation:  edges built through imported helper functions whose code
+                              was never uploaded (hidden inputs and logic)
     - isolated_subgraph:      connected component with no ADLS or known root node
                               (entire sub-pipeline has unclear origin)
     """
@@ -38,6 +40,7 @@ def detect_gaps(graph: LineageGraph) -> list[Gap]:
     gaps.extend(_missing_targets(graph, G))
     gaps.extend(_low_confidence_edges(graph))
     gaps.extend(_contradictory_paths(graph))
+    gaps.extend(_opaque_transformations(graph))
     gaps.extend(_conflicting_producers(graph))
     gaps.extend(_stewardship_required(graph))
     gaps.extend(_isolated_subgraphs(graph, G))
@@ -238,6 +241,42 @@ def _low_confidence_edges(graph: LineageGraph) -> list[Gap]:
                     f"Please confirm this relationship is correct."
                 ),
             ))
+    return gaps
+
+
+def _opaque_transformations(graph: LineageGraph) -> list[Gap]:
+    """
+    One gap per target built through helper functions we cannot see into
+    (e.g. ``strip_vat`` / ``to_eur`` imported from an unuploaded package).
+    Grouped per target so the SME gets one question, not one per input table.
+    """
+    by_target: dict[str, dict] = {}
+    for edge in graph.data_flow_edges():
+        open_calls = graph.unresolved_opaque(edge)
+        if not open_calls:
+            continue
+        entry = by_target.setdefault(edge.target_id, {"calls": [], "sources": []})
+        for c in open_calls:
+            if c not in entry["calls"]:
+                entry["calls"].append(c)
+        src = graph.nodes.get(edge.source_id)
+        if src and src.name not in entry["sources"]:
+            entry["sources"].append(src.name)
+
+    gaps = []
+    for target_id, info in by_target.items():
+        tgt = graph.nodes.get(target_id)
+        if tgt is None:
+            continue
+        gaps.append(Gap(
+            gap_type="opaque_transformation",
+            node_id=target_id,
+            description=(
+                f"'{tgt.name}' is built through helper functions whose code was not provided: "
+                f"{', '.join(info['calls'])}. Their inputs and logic are not in the lineage "
+                f"(known inputs: {', '.join(info['sources'][:6])})."
+            ),
+        ))
     return gaps
 
 

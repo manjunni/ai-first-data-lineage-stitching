@@ -64,6 +64,12 @@ _TEMPLATES: dict[str, str] = {
         "Which one is live in production? Please reply with the notebook/file name "
         "(or 'both' if they legitimately write different parts of the table)."
     ),
+    "opaque_transformation": (
+        "The code that builds '{node_name}' calls helper functions we cannot see: {helpers}. "
+        "What tables or files do they read, and what do they do to the data (joins, filters, "
+        "new columns)? You can reply with the helper module itself (.py upload) or list the "
+        "inputs, e.g. 'strip_vat reads catalog.ref.vat_rate; to_eur reads catalog.ref.fx_rate_daily'."
+    ),
     "contradictory_paths": (
         "There are conflicting records about how data flows from "
         "'{source_name}' to '{target_name}'. "
@@ -238,6 +244,17 @@ def _fill_template(gap: Gap, graph: LineageGraph) -> tuple[str, str]:
                         ev.append(f"Unity Catalog shows {c.artifact} wrote the table last")
                 evidence = (". ".join(ev) + ". ") if ev else ""
                 return tpl.format(node_name=node.full_path, claims=claims, evidence=evidence), context
+
+        elif gap.gap_type == "opaque_transformation":
+            node = graph.nodes.get(gap.node_id or "")
+            if node:
+                calls: list[str] = []
+                for e in graph.data_flow_edges():
+                    if e.target_id == node.id:
+                        calls += [c for c in graph.unresolved_opaque(e) if c not in calls]
+                helpers = ", ".join(f"{c.rsplit('.', 1)[-1]} (from {c.rsplit('.', 1)[0]})"
+                                    if "." in c else c for c in calls) or "unknown helpers"
+                return tpl.format(node_name=node.name, helpers=helpers), context
 
         elif gap.gap_type == "contradictory_paths":
             edge = _find_edge(gap.edge_id, graph)

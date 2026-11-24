@@ -60,6 +60,7 @@ class EdgeResponse(BaseModel):
     source_id: str
     target_id: str
     kind: str = "data_flow"
+    opaque_calls: list[str] = []  # unexplained helper functions (see opaque_transformation gaps)
     transformation: Optional[str]
     system_boundary: Optional[str]
     confidence: float

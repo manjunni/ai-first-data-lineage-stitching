@@ -1,3 +1,4 @@
+import re
 from datetime import datetime, timezone
 from langgraph.graph import StateGraph, END
 from langgraph.checkpoint.memory import MemorySaver
@@ -5,6 +6,8 @@ from langgraph.types import interrupt, Command
 
 from src.agents.state import LineageState
 from src.parsers.registry import PARSERS as _REGISTRY_PARSERS, find_parser
+from src.parsers.notebook_parser import _parse_python_file
+from src.parsers.pyspark_ast import extract_helpers, helper_module_without_writes
 from src.graph.stitcher import stitch_fragments, merge_fragments_into_graph
 from src.graph.gap_detector import detect_gaps
 from src.sme.question_generator import generate_questions
@@ -207,6 +210,50 @@ def _gap_signature(g) -> tuple:
     return (g.gap_type, g.node_id, g.edge_id)
 
 
+def _is_helper_module(artifact: dict) -> bool:
+    if not isinstance(artifact, dict):
+        return False
+    name = (artifact.get("filename") or "").lower()
+    content = artifact.get("content")
+    if not (name.endswith(".py") and isinstance(content, str)):
+        return False
+    try:
+        return helper_module_without_writes(content)
+    except SyntaxError:
+        return False
+
+
+def _reparse_with_helpers(state: LineageState, graph, audit: list[dict]) -> list:
+    """Re-evaluate uploaded scripts that call helpers an SME has now supplied."""
+    helpers: dict = {}
+    for src in graph.helper_modules.values():
+        helpers.update(extract_helpers(src))
+    open_calls = {c.rsplit(".", 1)[-1] for e in graph.data_flow_edges() for c in graph.unresolved_opaque(e)}
+    wanted = open_calls & set(helpers)
+    out = []
+    for art in state.get("artifacts", []):
+        name = art.get("filename", "")
+        content = art.get("content")
+        if not (name.lower().endswith(".py") and isinstance(content, str)) or _is_helper_module(art):
+            continue
+        if not any(re.search(rf"\b{re.escape(h)}\b", content) for h in wanted):
+            continue
+        try:
+            frag = _parse_python_file(content, name, helpers)
+        except Exception as exc:
+            audit.append({"step": "helper_module_resolved", "artifact": name,
+                          "warning": f"re-parse failed: {type(exc).__name__}", "ts": _now()})
+            continue
+        if not frag.edges:
+            continue
+        for e in frag.edges:
+            e.evidence = f"{e.evidence or name} (re-read with helper module(s) supplied by SME)"
+        audit.append({"step": "helper_module_resolved", "artifact": name,
+                      "functions": sorted(wanted), "edges": len(frag.edges), "ts": _now()})
+        out.append(frag)
+    return out
+
+
 def merge_response_artifacts_node(state: LineageState) -> dict:
     """
     Parse lineage artifacts (scripts, notebooks, ADF/PBI JSON) that SMEs sent as
@@ -220,9 +267,19 @@ def merge_response_artifacts_node(state: LineageState) -> dict:
     graph = state["lineage_graph"]
     audit: list[dict] = []
     new_fragments = []
+    new_helpers = False
     for r in responses:
         artifact, sme = r["artifact"], r.get("sme_email") or ""
         name = artifact.get("filename", "unknown")
+        if _is_helper_module(artifact):
+            # A shared helper module (functions, no writes): keep its source and
+            # re-read the notebooks that call it, below.
+            graph.helper_modules[name] = artifact.get("content", "")
+            new_helpers = True
+            audit.append({"step": "parse_response_artifact", "artifact": name,
+                          "parser": "helper_module", "functions": sorted(extract_helpers(artifact["content"])),
+                          "sme": sme, "ts": _now()})
+            continue
         parser = find_parser(artifact) if isinstance(artifact, dict) else None
         if parser is None:
             audit.append({"step": "parse_response_artifact", "artifact": name, "parser": None,
@@ -254,6 +311,9 @@ def merge_response_artifacts_node(state: LineageState) -> dict:
                           "warning": "artifact yielded no lineage edges", "ts": _now()})
             continue
         new_fragments.append(fragment)
+
+    if new_helpers:
+        new_fragments.extend(_reparse_with_helpers(state, graph, audit))
 
     if not new_fragments:
         return {"audit_trail": audit}

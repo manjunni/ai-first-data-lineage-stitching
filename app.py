@@ -743,7 +743,9 @@ def page_lineage_graph() -> None:
                         f"**Table lineage:** `{source_name}` → `{target_name}`  \n"
                         f"**System boundary:** {edge.get('system_boundary') or '—'}  \n"
                         f"**Transformation:** {edge.get('transformation') or '—'}  \n"
-                        f"**Table confidence:** {edge.get('confidence', 0):.0%} "
+                        + (f"**⚠ Unexplained helpers:** {', '.join(edge['opaque_calls'])}  \n"
+                           if edge.get('opaque_calls') else "")
+                        + f"**Table confidence:** {edge.get('confidence', 0):.0%} "
                         f"({edge.get('confidence_level', 'low')})  \n"
                         f"**Approval status:** {review_status}  \n"
                         f"**Approval obtained from:** "
@@ -997,14 +999,17 @@ def page_submit_responses() -> None:
                     placeholder="Type your answer here…",
                     label_visibility="collapsed",
                 )
-        uploaded = st.file_uploader(
-            "OR Upload a response document or a lineage script",
+        uploaded_files = st.file_uploader(
+            "OR Upload response documents or lineage scripts",
             type=["txt", "docx", "xlsx", "pdf", "json", "sql", "py", "ipynb"],
             key=f"response_file_{gap_id}",
-            help="Upload a document with the answer, or a .sql / .py / .ipynb script or ADF / "
-                 "Power BI .json that contains the missing lineage — the agent parses it.",
+            accept_multiple_files=True,
+            help="Upload one or more documents with the answer, or .sql / .py / .ipynb scripts and "
+                 "ADF / Power BI .json that contain the missing lineage (e.g. a notebook plus its "
+                 "helper modules) — the agent parses them all.",
         )
-        if uploaded is not None:
+        answer_parts: list[str] = []
+        for uploaded in uploaded_files or []:
             try:
                 kind, artifact = classify_upload(uploaded.name, uploaded.getvalue())
                 if kind == "artifact":
@@ -1012,7 +1017,6 @@ def page_submit_responses() -> None:
                         artifact, responder_role, run_id, explicit_gap_ids=[gap_id],
                     ))
                     st.caption(f"🧩 Lineage artifact ready to parse: {uploaded.name}")
-                    st.divider()
                     continue
                 extracted_text = extract_text_from_file(
                     uploaded.name, uploaded.getvalue()
@@ -1027,16 +1031,19 @@ def page_submit_responses() -> None:
                     for item in parsed
                     if item.get("gap_id") == gap_id and item.get("raw_answer", "").strip()
                 ]
-                upload_answers[gap_id] = "\n".join(matching) or extracted_text
-                if not upload_answers[gap_id]:
+                text = "\n".join(matching) or extracted_text
+                if not text:
                     upload_errors.append(f"{uploaded.name}: no answer text found")
                 else:
+                    answer_parts.append(text)
                     st.caption(f"📄 Uploaded answer ready: {uploaded.name}")
             except (FileHandlerError, ArtifactReplyError, ValueError) as exc:
                 upload_errors.append(f"{uploaded.name}: {exc}")
             except Exception as exc:
                 upload_errors.append(f"{uploaded.name}: {exc}")
-        
+        if answer_parts:
+            upload_answers[gap_id] = "\n".join(answer_parts)
+
         st.divider()
 
     col_submit, col_clear = st.columns([2, 1])

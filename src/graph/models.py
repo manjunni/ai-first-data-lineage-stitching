@@ -30,6 +30,7 @@ class LineageNode(BaseModel):
     full_path: str
     description: Optional[str] = None
     owner: Optional[str] = None
+    columns: list[str] = Field(default_factory=list)  # known schema (e.g. Unity Catalog export)
 
 
 class ColumnMapping(BaseModel):
@@ -59,6 +60,11 @@ class LineageEdge(BaseModel):
     orchestrated_by: Optional[str] = None
     # Artifacts (filenames) whose parsed code produces this edge.
     produced_by: list[str] = Field(default_factory=list)
+    # Helper functions the parser could not see into (imported from a module that
+    # was never uploaded), as dotted names: "action_fin_utils.vat.strip_vat".
+    # They hide inputs and logic, so they raise an `opaque_transformation` gap.
+    opaque_calls: list[str] = Field(default_factory=list)
+    opaque_resolved: list[str] = Field(default_factory=list)  # explained by an SME
     confidence: float = 0.0
     confidence_level: ConfidenceLevel = ConfidenceLevel.LOW
     evidence: Optional[str] = None         # artifact name / SME name
@@ -108,6 +114,9 @@ class LineageGraph(BaseModel):
     nodes: dict[str, LineageNode] = Field(default_factory=dict)
     edges: list[LineageEdge] = Field(default_factory=list)
     producer_conflicts: list[ProducerConflict] = Field(default_factory=list)
+    # Helper-module sources SMEs supplied (filename -> python source). Kept so a
+    # notebook can be re-evaluated with every helper known so far.
+    helper_modules: dict[str, str] = Field(default_factory=dict)
 
     def open_conflicts(self) -> list[ProducerConflict]:
         return [c for c in self.producer_conflicts if not c.resolved_artifact]
@@ -115,6 +124,10 @@ class LineageGraph(BaseModel):
     def data_flow_edges(self) -> list[LineageEdge]:
         """Edges that represent data movement (everything except relationships)."""
         return [e for e in self.edges if e.kind != "relationship"]
+
+    def unresolved_opaque(self, edge: "LineageEdge") -> list[str]:
+        return [c for c in edge.opaque_calls
+                if c not in edge.opaque_resolved and c.rsplit(".", 1)[-1] not in edge.opaque_resolved]
 
     def contested_edge_ids(self) -> set[str]:
         """Edges into a target whose producer is still disputed."""

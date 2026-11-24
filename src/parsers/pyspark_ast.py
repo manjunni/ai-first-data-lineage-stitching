@@ -19,6 +19,7 @@ The stitcher later pattern-matches templated names against concrete tables.
 from __future__ import annotations
 
 import ast
+import builtins
 import re
 from dataclasses import dataclass, field
 
@@ -39,16 +40,46 @@ class Str:
         return bool(_PH.search(self.text))
 
 
+@dataclass(frozen=True)
+class Origin:
+    """A source column feeding a derived column. ``exact`` is False when the
+    column could belong to any of several sources of the DataFrame."""
+    src: str
+    col: str
+    exact: bool = True
+    verified: bool = True  # False when an opaque helper may have produced the column
+
+
+@dataclass
+class ColDef:
+    origins: tuple = ()
+    expr: str | None = None  # None for plain pass-through / rename
+
+
 @dataclass
 class DF:
     sources: list[str] = field(default_factory=list)
     ops: list[str] = field(default_factory=list)
     opaque: list[str] = field(default_factory=list)
     soft: bool = False
+    # Column lineage: columns defined by select/withColumn/rename; and the
+    # sources whose remaining columns pass through untouched.
+    cols: dict = field(default_factory=dict)
+    open_sources: list[str] | None = None
+
+    def __post_init__(self) -> None:
+        if self.open_sources is None:
+            self.open_sources = list(self.sources)
 
     def merged(self, *others: "DF", op: str | None = None) -> "DF":
-        out = DF(list(self.sources), list(self.ops), list(self.opaque), self.soft)
+        out = DF(list(self.sources), list(self.ops), list(self.opaque), self.soft,
+                 dict(self.cols), list(self.open_sources or []))
         for o in others:
+            for k, v in o.cols.items():
+                out.cols.setdefault(k, v)
+            for s in o.open_sources or []:
+                if s not in out.open_sources:
+                    out.open_sources.append(s)
             for s in o.sources:
                 if s not in out.sources:
                     out.sources.append(s)
@@ -142,6 +173,93 @@ def _expr_hint(node: ast.AST) -> str:
     return "expr"
 
 
+# Functions whose positional args at these indexes are literals, not columns.
+_LITERAL_ARG_POS: dict[str, set[int]] = {
+    "concat_ws": {0}, "date_format": {1}, "to_date": {1}, "to_timestamp": {1},
+    "regexp_replace": {1, 2}, "regexp_extract": {1, 2}, "split": {1}, "round": {1},
+    "date_trunc": {0}, "trunc": {1}, "lpad": {1, 2}, "rpad": {1, 2}, "substring": {1, 2},
+    "sha2": {1}, "from_unixtime": {1}, "unix_timestamp": {1}, "date_sub": {1},
+    "date_add": {1}, "add_months": {1}, "lit": {0}, "expr": {0},
+}
+
+
+def _is_functions_call(func: ast.AST, imports: dict) -> bool:
+    """F.upper(...) / functions.upper(...) / `from pyspark.sql.functions import upper`."""
+    if isinstance(func, ast.Attribute):
+        root = _root_name(func.value)
+        return root in ("F", "functions") or (imports.get(root or "", "").startswith("pyspark.sql"))
+    if isinstance(func, ast.Name):
+        return imports.get(func.id, "").startswith("pyspark.sql.functions")
+    return False
+
+
+def _is_plain_column(node: ast.AST) -> bool:
+    """col("x") / col("x").cast(..) style single-column reference without arithmetic."""
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("cast", "alias"):
+        return _is_plain_column(node.func.value)
+    if isinstance(node, ast.Call):
+        n = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+        return n in ("col", "column")
+    return isinstance(node, (ast.Constant, ast.Attribute, ast.Subscript))
+
+
+def _expr_text(node: ast.AST, env: dict | None = None) -> str:
+    """Source text of an expression, with helper parameters replaced by the
+    column names they were called with (``F.col(gross_col)`` → ``F.col('gross_amount_local')``)."""
+    try:
+        if env:
+            class _Sub(ast.NodeTransformer):
+                def visit_Name(self, n):  # noqa: N802
+                    v = env.get(n.id)
+                    return ast.copy_location(ast.Constant(value=v.text), n) if isinstance(v, Str) else n
+            node = _Sub().visit(ast.parse(ast.unparse(node), mode="eval")).body
+        return " ".join(ast.unparse(node).split())[:300]
+    except Exception:
+        return "expression"
+
+
+def _sql_expr_items(text: str) -> list[tuple[str, list[str], str]]:
+    """(name, referenced columns, sql) for a selectExpr / expr string."""
+    try:
+        import sqlglot
+        from sqlglot import exp
+        tree = sqlglot.parse_one(f"SELECT {text}", read="spark")
+    except Exception:
+        return []
+    out = []
+    for proj in tree.expressions:
+        name = proj.alias_or_name
+        inner = proj.this if isinstance(proj, exp.Alias) else proj
+        refs = list(dict.fromkeys(c.name for c in inner.find_all(exp.Column)))
+        if name:
+            out.append((name, refs, inner.sql(dialect="spark")))
+    return out
+
+
+def _sql_expr_refs(text: str) -> list[str]:
+    items = _sql_expr_items(text)
+    return list(dict.fromkeys(r for _n, refs, _t in items for r in refs))
+
+
+def _root_name(node: ast.AST) -> str | None:
+    while isinstance(node, ast.Attribute):
+        node = node.value
+    return node.id if isinstance(node, ast.Name) else None
+
+
+# Modules whose functions are platform/library calls, not customer helper code.
+_PLATFORM_MODULES = {
+    "pyspark", "delta", "dlt", "databricks", "typing", "datetime", "functools",
+    "itertools", "collections", "re", "os", "sys", "json", "math", "time", "logging",
+    "pandas", "numpy", "mlflow", "sklearn", "builtins",
+}
+_NOT_OPAQUE = {"display", "displayHTML", "print", "dbutils", "spark"}
+
+
+def _is_platform_module(origin: str) -> bool:
+    return origin.split(".")[0] in _PLATFORM_MODULES
+
+
 # ---------------------------------------------------------------------------
 # Evaluator
 # ---------------------------------------------------------------------------
@@ -154,6 +272,8 @@ class _Evaluator:
         self.result = EvalResult()
         self.widgets: dict[str, str] = {}
         self.functions: dict[str, ast.FunctionDef] = {}
+        # local alias -> dotted origin ("strip_vat" -> "action_fin_utils.vat.strip_vat")
+        self.imports: dict[str, str] = {}
         self.depth = 0
 
     # -- statements --------------------------------------------------------
@@ -170,6 +290,13 @@ class _Evaluator:
     def stmt(self, st: ast.stmt, env: dict):
         if isinstance(st, ast.FunctionDef):
             self.functions[st.name] = st
+        elif isinstance(st, ast.ImportFrom):
+            mod = ("." * st.level) + (st.module or "")
+            for a in st.names:
+                self.imports[a.asname or a.name] = f"{mod}.{a.name}".lstrip(".")
+        elif isinstance(st, ast.Import):
+            for a in st.names:
+                self.imports[a.asname or a.name.split(".")[0]] = a.name
         elif isinstance(st, ast.Assign):
             val = self.eval(st.value, env)
             for tgt in st.targets:
@@ -328,6 +455,8 @@ class _Evaluator:
     def _attribute(self, node: ast.Attribute, env: dict):
         base = self.eval(node.value, env)
         attr = node.attr
+        if attr in ("sparkSession", "spark_session"):
+            return _Spark()  # ``spark = df.sparkSession`` inside helpers
         if isinstance(base, _Spark):
             if attr in ("read", "readStream"):
                 return _Reader()
@@ -360,7 +489,9 @@ class _Evaluator:
                 return self.eval(node.args[0], env)
             dfs = self._df_args(node, env)
             if dfs:
-                return dfs[0].merged(*dfs[1:]).merged(DF(opaque=[name]))
+                out = dfs[0].merged(*dfs[1:])
+                label = self._opaque_label(name)
+                return out.merged(DF(opaque=[label])) if label else out
             return UNKNOWN
 
         if not isinstance(func, ast.Attribute):
@@ -436,6 +567,10 @@ class _Evaluator:
             others = self._df_args(node, env)
             op = method if method in _DF_OPS else None
             out = recv.merged(*others, op=op)
+            try:
+                self._columns(out, recv, others, method, node, env)
+            except Exception:  # column lineage is best-effort; never break table lineage
+                pass
             return out
 
         # String methods
@@ -461,9 +596,177 @@ class _Evaluator:
         # Method on an unknown object (e.g. F.col(...), strip_vat module func)
         dfs = self._df_args(node, env)
         if dfs:
-            label = f"{_expr_hint(func.value)}.{method}"
-            return dfs[0].merged(*dfs[1:]).merged(DF(opaque=[label]))
+            out = dfs[0].merged(*dfs[1:])
+            root = _root_name(func.value)
+            origin = self.imports.get(root or "")
+            if origin and not _is_platform_module(origin):
+                # module helper called as ``vat.strip_vat(df)``
+                return out.merged(DF(opaque=[f"{origin}.{method}"]))
+            return out
         return UNKNOWN
+
+    # -- column lineage ----------------------------------------------------
+
+    def _resolve(self, names: list[str], df: DF) -> tuple:
+        """Origins of the given column names as seen on ``df``."""
+        out: list[Origin] = []
+        for name in names:
+            if name in df.cols:
+                out.extend(df.cols[name].origins)
+                continue
+            opens = df.open_sources or []
+            verified = not df.opaque
+            for s in opens:
+                out.append(Origin(s, name, exact=len(opens) == 1 and verified, verified=verified))
+        return tuple(dict.fromkeys(out))
+
+    def _refs(self, node: ast.AST, env: dict) -> list[str]:
+        """Column names an expression reads."""
+        refs: list[str] = []
+
+        def add(n: str) -> None:
+            if n and n != "*" and n not in refs:
+                refs.append(n)
+
+        def walk(n: ast.AST) -> None:
+            if isinstance(n, ast.Call):
+                fname = n.func.attr if isinstance(n.func, ast.Attribute) else (
+                    n.func.id if isinstance(n.func, ast.Name) else "")
+                if fname in ("col", "column") and n.args:
+                    v = self.eval(n.args[0], env)
+                    if isinstance(v, Str):
+                        add(v.text)
+                    return
+                if fname in ("expr", "selectExpr") and n.args:
+                    v = self.eval(n.args[0], env)
+                    if isinstance(v, Str):
+                        for r in _sql_expr_refs(v.text):
+                            add(r)
+                    return
+                if fname == "lit":
+                    return
+                if _is_functions_call(n.func, self.imports):
+                    skip = _LITERAL_ARG_POS.get(fname, set())
+                    for i, a in enumerate(n.args):
+                        if isinstance(a, ast.Constant) and isinstance(a.value, str):
+                            if i not in skip:
+                                add(a.value)
+                        else:
+                            walk(a)
+                    for k in n.keywords:
+                        walk(k.value)
+                    return
+            if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name):
+                if isinstance(env.get(n.value.id), DF):
+                    add(n.attr)  # pos.article_ean
+                    return
+            if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) \
+                    and isinstance(env.get(n.value.id), DF):
+                key = n.slice
+                if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                    add(key.value)
+                return
+            for c in ast.iter_child_nodes(n):
+                walk(c)
+
+        walk(node)
+        return refs
+
+    def _item(self, node: ast.AST, df: DF, env: dict, keep_name: bool = True):
+        """(output_name, ColDef) for one select/agg item, or None."""
+        expr = node
+        name: str | None = None
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                and node.func.attr in ("alias", "name") and node.args:
+            v = self.eval(node.args[0], env)
+            name = v.text if isinstance(v, Str) else None
+            expr = node.func.value
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            name = node.value
+        elif isinstance(node, ast.Name):
+            v = self.eval(node, env)
+            if isinstance(v, Str):
+                name, expr = v.text, ast.Constant(value=v.text)
+        if name is None:
+            names = self._refs(expr, env)
+            name = names[0] if len(names) == 1 and _is_plain_column(expr) else None
+        if name is None or name == "*":
+            return None
+        refs = self._refs(expr, env) if not (isinstance(expr, ast.Constant)) else [str(expr.value)]
+        origins = self._resolve(refs, df)
+        plain = isinstance(expr, ast.Constant) or _is_plain_column(expr)
+        if plain and len(refs) == 1 and refs[0] in df.cols:
+            return name, df.cols[refs[0]]  # keep the earlier derivation's expression
+        return name, ColDef(origins, None if plain else _expr_text(expr, env))
+
+    def _columns(self, out: DF, recv: DF, others: list, method: str, node: ast.Call, env: dict) -> None:
+        args = list(node.args)
+        if method in ("select", "agg", "selectExpr"):
+            flat: list[ast.AST] = []
+            for a in args:
+                flat.extend(a.elts if isinstance(a, (ast.List, ast.Tuple)) else [a])
+            new: dict[str, ColDef] = {}
+            star = False
+            for a in flat:
+                if method == "selectExpr":
+                    v = self.eval(a, env)
+                    if isinstance(v, Str):
+                        for nm, refs, text in _sql_expr_items(v.text):
+                            new[nm] = ColDef(self._resolve(refs, recv), text if text != nm else None)
+                    continue
+                if isinstance(a, ast.Constant) and a.value == "*":
+                    star = True
+                    continue
+                it = self._item(a, recv, env)
+                if it:
+                    new[it[0]] = it[1]
+            if method == "agg":
+                out.cols = {**recv.cols, **new}
+            elif star:
+                out.cols = {**recv.cols, **new}
+            else:
+                out.cols = new
+                out.open_sources = []
+        elif method == "withColumn" and len(args) >= 2:
+            v = self.eval(args[0], env)
+            if isinstance(v, Str):
+                refs = self._refs(args[1], env)
+                out.cols[v.text] = ColDef(self._resolve(refs, recv), _expr_text(args[1], env))
+        elif method == "withColumnRenamed" and len(args) >= 2:
+            old, new_ = self.eval(args[0], env), self.eval(args[1], env)
+            if isinstance(old, Str) and isinstance(new_, Str):
+                out.cols[new_.text] = ColDef(self._resolve([old.text], recv), None)
+        elif method == "drop":
+            for a in args:
+                v = self.eval(a, env)
+                if isinstance(v, Str):
+                    out.cols.pop(v.text, None)
+        elif method == "join" and others:
+            keys: list[str] = []
+            if len(args) >= 2:
+                on = self.eval(args[1], env)
+                if isinstance(on, Str):
+                    keys = [on.text]
+                elif isinstance(on, ListVal):
+                    keys = [i.text for i in on.items if isinstance(i, Str)]
+            for k in keys:  # USING-join: the key column is the left side's
+                if k not in recv.cols:
+                    out.cols.pop(k, None)
+        elif method in ("union", "unionAll", "unionByName") and others:
+            for k, v in list(out.cols.items()):
+                for o in others:
+                    if k in o.cols and k in recv.cols:
+                        out.cols[k] = ColDef(tuple(dict.fromkeys(recv.cols[k].origins + o.cols[k].origins)),
+                                             recv.cols[k].expr)
+
+    def _opaque_label(self, name: str) -> str | None:
+        """Dotted name of an unresolvable helper, or None for platform/builtin calls."""
+        origin = self.imports.get(name)
+        if origin:
+            return None if _is_platform_module(origin) else origin
+        if name in _NOT_OPAQUE or hasattr(builtins, name):
+            return None
+        return name
 
     def _df_args(self, node: ast.Call, env: dict) -> list[DF]:
         out = []
@@ -541,12 +844,33 @@ def _sql_select_sources(sql: str) -> list[str]:
 # Public entry point
 # ---------------------------------------------------------------------------
 
-def evaluate_python(source: str) -> EvalResult:
-    """Parse ``source`` and return the writes (with upstream DataFrame sources) it performs."""
+def evaluate_python(source: str, helpers: dict[str, ast.FunctionDef] | None = None) -> EvalResult:
+    """Parse ``source`` and return the writes (with upstream DataFrame sources) it performs.
+
+    ``helpers`` are function definitions from helper modules the SME supplied
+    (see ``extract_helpers``); they are inlined like functions defined in the file.
+    """
     tree = ast.parse(_strip_magics(source))
     ev = _Evaluator()
+    if helpers:
+        ev.functions.update(helpers)
     ev.run(tree.body, {})
     return ev.result
+
+
+def extract_helpers(source: str) -> dict[str, ast.FunctionDef]:
+    """Top-level function definitions of a helper module (never executed)."""
+    try:
+        tree = ast.parse(_strip_magics(source))
+    except SyntaxError:
+        return {}
+    return {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+
+
+def helper_module_without_writes(source: str) -> bool:
+    """True for a plain helper module: has functions and performs no top-level write."""
+    helpers = extract_helpers(source)
+    return bool(helpers) and not evaluate_python(source).writes
 
 
 def _strip_magics(source: str) -> str:
