@@ -131,8 +131,11 @@ def test_undeclared_landing_data_needs_stewardship_with_suggested_steward():
     assert "stewardship required" in generate_mermaid(g)
 
 
+@patch("src.auth.settings.lineage_users_json", '{"owner@x":{"password":"x","role":"Data Owner"}}')
 def test_catalog_payloads_carry_stewardship_status():
     g = _graph()
+    for e in g.edges:
+        e.review_status, e.reviewed_by = "approved", "owner@x"
     assets = {a["name"]: a for a in _graph_to_collibra_payload(g, "r")["assets"]}
     assert assets["ds_supplier"]["stewardship_status"] == "required"
     assert assets["ds_supplier"]["suggested_steward"] == "Category Buying"

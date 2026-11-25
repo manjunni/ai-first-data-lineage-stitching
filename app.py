@@ -24,7 +24,7 @@ from src.ui.components import (
 from src.sme.email_handler import parse_responses_from_text
 from src.sme.file_handlers import FileHandlerError, extract_text_from_file
 from src.sme.artifact_replies import ArtifactReplyError, build_artifact_responses, classify_upload
-from src.auth import role_can_publish, role_for_user
+from src.auth import ROLE_RANK, role_can_publish, role_for_user
 
 # ---------------------------------------------------------------------------
 # Page config
@@ -225,6 +225,7 @@ _DEFAULTS = {
     "last_run_result": None,
     "authenticated_user": None,
     "authenticated_role": None,
+    "auth_token": None,
 }
 for key, val in _DEFAULTS.items():
     if key not in st.session_state:
@@ -236,7 +237,7 @@ for key, val in _DEFAULTS.items():
 # ---------------------------------------------------------------------------
 
 def client() -> LineageApiClient:
-    return LineageApiClient(st.session_state.api_url)
+    return LineageApiClient(st.session_state.api_url, token=st.session_state.auth_token)
 
 
 st.markdown("""
@@ -342,6 +343,7 @@ def render_login() -> None:
             if result:
                 st.session_state.authenticated_user = result["username"]
                 st.session_state.authenticated_role = result["role"]
+                st.session_state.auth_token = result.get("token")
                 st.rerun()
         except ApiError:
             st.error("Invalid username or password.")
@@ -389,6 +391,7 @@ def render_sidebar() -> None:
         if st.button("Sign out", use_container_width=True):
             st.session_state.authenticated_user = None
             st.session_state.authenticated_role = None
+            st.session_state.auth_token = None
             st.rerun()
 
         # API connection
@@ -805,7 +808,9 @@ def page_lineage_graph() -> None:
                             "Rejection reason (required when rejecting)",
                             key=f"graph_review_reason_{edge['id']}",
                         )
-                        approve_col, reject_col = st.columns(2)
+                        if edge.get("stewardship_flag"):
+                            st.info("🏷️ Stewardship required (set by a Data Steward).")
+                        approve_col, reject_col, flag_col = st.columns(3)
                         if approve_col.button(
                             "✅ Approve lineage",
                             key=f"graph_approve_{edge['id']}",
@@ -816,8 +821,6 @@ def page_lineage_graph() -> None:
                                     run_id,
                                     edge["id"],
                                     "approve",
-                                    reviewer,
-                                    reviewer_role,
                                 )
                             if result:
                                 st.success("Lineage edge approved.")
@@ -835,13 +838,25 @@ def page_lineage_graph() -> None:
                                         run_id,
                                         edge["id"],
                                         "reject",
-                                        reviewer,
-                                        reviewer_role,
                                         reason,
                                     )
                                 if result:
                                     st.success("Lineage edge rejected.")
                                     st.rerun()
+                        if ROLE_RANK.get(reviewer_role, 0) >= ROLE_RANK["Domain Steward"] and flag_col.button(
+                            "🏷️ Stewardship required",
+                            key=f"graph_flag_{edge['id']}",
+                        ):
+                            with st.spinner("Saving flag…"):
+                                result = _api_call(
+                                    client().review_lineage_edge,
+                                    run_id,
+                                    edge["id"],
+                                    "flag_stewardship",
+                                )
+                            if result:
+                                st.success("Flagged: stewardship required.")
+                                st.rerun()
         else:
             empty_state("↔️", "No table relationships available")
 
@@ -1133,15 +1148,23 @@ def page_publish() -> None:
 
     lineage = _api_call(client().get_lineage, run_id)
     lineage_edges = (lineage or {}).get("edges", [])
-    lineage_approved = bool(lineage_edges) and all(
-        edge.get("review_status") == "approved"
+    owner_approved = [
+        edge for edge in lineage_edges
+        if edge.get("review_status") == "approved"
         and role_can_publish(role_for_user(edge.get("reviewed_by")))
-        for edge in lineage_edges
+    ]
+    lineage_approved = bool(owner_approved) and role_can_publish(
+        st.session_state.authenticated_role
     )
-    if not lineage_approved:
-        st.warning(
-            "Publishing is locked until every lineage edge is approved by a "
-            "Data Owner."
+    pending_count = len(lineage_edges) - len(owner_approved)
+    if not owner_approved:
+        st.warning("Publishing is locked until a Data Owner approves at least one lineage edge.")
+    elif not role_can_publish(st.session_state.authenticated_role):
+        st.warning("Only a Data Owner can publish.")
+    elif pending_count:
+        st.info(
+            f"{len(owner_approved)} Data Owner-approved edge(s) will be published; "
+            f"{pending_count} pending or rejected edge(s) will be skipped."
         )
 
     # Compute catalog_ready BEFORE rendering the columns so the button's
@@ -1193,7 +1216,7 @@ def page_publish() -> None:
         help=(
             f"Configure {catalog.capitalize()} credentials in .env first"
             if not catalog_ready
-            else "Every lineage edge requires approval from a Data owner role"
+            else "Needs a Data Owner login and at least one Data Owner-approved edge"
             if not lineage_approved
             else None
         ),
@@ -1214,6 +1237,11 @@ def _render_publish_result(result: dict) -> None:
     cols[1].metric("Nodes", result.get("nodes_published", 0))
     cols[2].metric("Edges", result.get("edges_published", 0))
     cols[3].metric("Errors", len(result.get("errors", [])))
+
+    skipped = result.get("edges_not_published") or []
+    if skipped:
+        with st.expander(f"⏸️ {len(skipped)} edge(s) not published"):
+            st.dataframe(pd.DataFrame(skipped), use_container_width=True, hide_index=True)
 
     if result.get("errors"):
         with st.expander("❌ Errors"):

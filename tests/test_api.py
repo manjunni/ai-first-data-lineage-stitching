@@ -11,6 +11,12 @@ from unittest.mock import MagicMock, patch, AsyncMock
 import pytest
 from fastapi.testclient import TestClient
 
+from src.auth import issue_token
+
+
+def _H(user: str) -> dict:
+    return {"Authorization": f"Bearer {issue_token(user)}"}
+
 from src.graph.models import (
     LineageGraph, LineageNode, LineageEdge,
     LineageFragment, SystemType, ConfidenceLevel, Gap,
@@ -118,6 +124,7 @@ def test_lineage_review_accepts_initial_authenticated_approval(client):
                 "reviewer": "analyst@company.com",
                 "role": "Analyst",
             },
+            headers=_H("analyst@company.com"),
         )
     assert resp.status_code == 200, resp.text
     assert resp.json()["review_status"] == "approved"
@@ -655,7 +662,7 @@ class TestPublishEndpoints:
                 nodes_published=2, edges_published=1,
             )
             mock_get_pub.return_value = mock_pub
-            resp = c.post(f"/runs/{run_id}/publish", json={"catalog": "dry_run"})
+            resp = c.post(f"/runs/{run_id}/publish", json={"catalog": "dry_run"}, headers=_H("owner@company.com"))
 
         assert resp.status_code == 200
         mock_pub.publish.assert_called_once()
@@ -671,7 +678,7 @@ class TestPublishEndpoints:
             "src.auth.settings.lineage_users_json",
             '{"analyst@company.com":{"password":"change-me","role":"Analyst"}}',
         ):
-            resp = c.post(f"/runs/{run_id}/publish", json={"catalog": "dry_run"})
+            resp = c.post(f"/runs/{run_id}/publish", json={"catalog": "dry_run"}, headers=_H("analyst@company.com"))
 
         assert resp.status_code == 403
         assert "Data Owner" in resp.json()["detail"]
@@ -694,6 +701,7 @@ class TestPublishEndpoints:
                     "role": "Data Owner",
                     "reason": "Attempted change",
                 },
+                headers=_H("owner@company.com"),
             )
 
         assert resp.status_code == 403
@@ -702,7 +710,14 @@ class TestPublishEndpoints:
     def test_publish_409_when_not_finalized(self, client):
         c, (mock, run_id, state) = client
         state["status"] = "emails_sent"
-        resp = c.post(f"/runs/{run_id}/publish", json={"catalog": "dry_run"})
+        with patch(
+            "src.auth.settings.lineage_users_json",
+            '{"owner@company.com":{"password":"x","role":"Data Owner"}}',
+        ):
+            resp = c.post(
+                f"/runs/{run_id}/publish", json={"catalog": "dry_run"},
+                headers=_H("owner@company.com"),
+            )
         assert resp.status_code == 409
 
     def test_preview_404_when_no_graph(self, client):
@@ -718,3 +733,140 @@ class TestPublishEndpoints:
         data = resp.json()
         for field in ("catalog", "status", "success", "nodes_published", "edges_published", "errors"):
             assert field in data
+
+
+# --- Approval scenarios S5-S7: stewardship flag and the publish gate --------
+
+_USERS = (
+    '{"analyst":{"password":"x","role":"Analyst"},'
+    '"steward":{"password":"x","role":"Domain Steward"},'
+    '"owner":{"password":"x","role":"Data Owner"}}'
+)
+
+
+def _review(c, run_id, edge, who, role, decision, reason=None):
+    return c.post(
+        f"/runs/{run_id}/lineage/edges/{edge.id}/review",
+        json={"decision": decision, "reason": reason, "role": role},
+        headers=_H(who),
+    )
+
+
+def test_stewardship_flag_survives_owner_approval_and_is_published(client):
+    c, (mock, run_id, state) = client
+    state["status"] = "finalized"
+    edge = state["lineage_graph"].edges[0]
+    with patch("src.auth.settings.lineage_users_json", _USERS):
+        assert _review(c, run_id, edge, "analyst", "Analyst", "approve").status_code == 200
+        r = _review(c, run_id, edge, "steward", "Domain Steward", "flag_stewardship")
+        assert r.status_code == 200 and r.json()["stewardship_flag"] is True
+        assert r.json()["review_status"] == "pending"
+        assert _review(c, run_id, edge, "owner", "Data Owner", "approve").status_code == 200
+        assert _review(c, run_id, edge, "steward", "Domain Steward", "reject", "x").status_code == 403
+        resp = c.post(f"/runs/{run_id}/publish", json={"catalog": "dry_run"}, headers=_H("owner"))
+    assert resp.status_code == 200
+    assert edge.stewardship_flag is True
+    assert resp.json()["payload_summary"]["lineage"][0]["stewardship_status"] == "required"
+
+
+def test_analyst_cannot_flag_stewardship(client):
+    c, (mock, run_id, state) = client
+    edge = state["lineage_graph"].edges[0]
+    with patch("src.auth.settings.lineage_users_json", _USERS):
+        r = _review(c, run_id, edge, "analyst", "Analyst", "flag_stewardship")
+    assert r.status_code == 403 and not edge.stewardship_flag
+
+
+def test_publish_skips_pending_edges_and_reports_them(client):
+    c, (mock, run_id, state) = client
+    state["status"] = "finalized"
+    graph = state["lineage_graph"]
+    approved = graph.edges[0]
+    pending = approved.model_copy(update={"id": "pending-edge", "review_status": "pending", "reviewed_by": None})
+    graph.edges.append(pending)
+    with patch("src.auth.settings.lineage_users_json", _USERS):
+        _review(c, run_id, approved, "owner", "Data Owner", "approve")
+        resp = c.post(f"/runs/{run_id}/publish", json={"catalog": "dry_run"}, headers=_H("owner"))
+        # S7: once the owner approves the rest, it is published too
+        _review(c, run_id, pending, "owner", "Data Owner", "approve")
+        resp2 = c.post(f"/runs/{run_id}/publish", json={"catalog": "dry_run"}, headers=_H("owner"))
+    body = resp.json()
+    assert resp.status_code == 200 and body["edges_published"] == 1
+    assert [e["edge_id"] for e in body["edges_not_published"]] == ["pending-edge"]
+    assert resp2.json()["edges_published"] == 2 and resp2.json()["edges_not_published"] == []
+
+
+def test_owner_rejected_edge_does_not_block_publish_of_others(client):
+    c, (mock, run_id, state) = client
+    state["status"] = "finalized"
+    graph = state["lineage_graph"]
+    ok = graph.edges[0]
+    bad = ok.model_copy(update={"id": "bad-edge"})
+    graph.edges.append(bad)
+    with patch("src.auth.settings.lineage_users_json", _USERS):
+        _review(c, run_id, ok, "owner", "Data Owner", "approve")
+        _review(c, run_id, bad, "owner", "Data Owner", "reject", "stale")
+        resp = c.post(f"/runs/{run_id}/publish", json={"catalog": "dry_run"}, headers=_H("owner"))
+        locked = _review(c, run_id, bad, "owner", "Data Owner", "approve")
+    assert resp.status_code == 200 and resp.json()["edges_published"] == 1
+    assert locked.status_code == 403  # owner rejection is read-only too
+
+
+# --- Verified identity and approval confidence ------------------------------
+
+def test_review_and_publish_require_a_token(client):
+    c, (mock, run_id, state) = client
+    state["status"] = "finalized"
+    edge = state["lineage_graph"].edges[0]
+    with patch("src.auth.settings.lineage_users_json", _USERS):
+        r = c.post(f"/runs/{run_id}/lineage/edges/{edge.id}/review", json={"decision": "approve"})
+        p = c.post(f"/runs/{run_id}/publish", json={"catalog": "dry_run"})
+        forged = c.post(
+            f"/runs/{run_id}/lineage/edges/{edge.id}/review", json={"decision": "approve"},
+            headers={"Authorization": "Bearer eyJ1Ijoib3duZXIifQ.bogus"},
+        )
+    assert (r.status_code, p.status_code, forged.status_code) == (401, 401, 401)
+    assert edge.review_status == "pending"
+
+
+def test_claiming_another_identity_or_role_is_rejected(client):
+    c, (mock, run_id, state) = client
+    edge = state["lineage_graph"].edges[0]
+    with patch("src.auth.settings.lineage_users_json", _USERS):
+        r = c.post(
+            f"/runs/{run_id}/lineage/edges/{edge.id}/review",
+            json={"decision": "approve", "reviewer": "owner", "role": "Data Owner"},
+            headers=_H("analyst"),
+        )
+    assert r.status_code == 403 and edge.review_status == "pending"
+
+
+def test_only_data_owner_can_publish(client):
+    c, (mock, run_id, state) = client
+    state["status"] = "finalized"
+    with patch("src.auth.settings.lineage_users_json", _USERS):
+        r = c.post(f"/runs/{run_id}/publish", json={"catalog": "dry_run"}, headers=_H("steward"))
+    assert r.status_code == 403
+
+
+def test_only_data_owner_approval_locks_confidence(client):
+    c, (mock, run_id, state) = client
+    edge = state["lineage_graph"].edges[0]
+    edge.confidence = 0.6
+    with patch("src.auth.settings.lineage_users_json", _USERS):
+        _review(c, run_id, edge, "analyst", "Analyst", "approve")
+        assert edge.review_status == "approved" and edge.confidence == 0.6
+        assert edge.sme_approved_by is None
+        _review(c, run_id, edge, "owner", "Data Owner", "approve")
+    assert edge.confidence == 0.95 and edge.sme_approved_by == "owner"
+
+
+def test_token_expiry_and_tampering():
+    from src import auth
+    with patch("src.auth.settings.lineage_users_json", _USERS):
+        t = auth.issue_token("owner", now=1_000)
+        assert auth.verify_token(t, now=1_100).role == "Data Owner"
+        assert auth.verify_token(t, now=1_000 + auth.TOKEN_TTL_SECONDS + 1) is None
+        body, sig = t.split(".")
+        assert auth.verify_token(body + "." + sig[:-2] + "xx", now=1_100) is None
+        assert auth.verify_token(auth.issue_token("ghost", now=1_000), now=1_100) is None

@@ -1,5 +1,6 @@
 """Power BI derived tables, relationships (separate edge kind), reports, measures."""
 import json
+from unittest.mock import patch
 
 import networkx as nx
 
@@ -107,7 +108,10 @@ def test_relationships_do_not_create_cycles_gaps_scores_or_publishing():
     assert graph_confidence_summary(g, scores)["total_edges"] == len(g.data_flow_edges())
     assert not any(x.edge_id in rel_ids for x in detect_gaps(g))
 
-    result = get_publisher("dry_run").publish(g, "run-1")
+    for e in g.data_flow_edges():
+        e.review_status, e.reviewed_by = "approved", "owner@x"
+    with patch("src.auth.settings.lineage_users_json", '{"owner@x":{"password":"x","role":"Data Owner"}}'):
+        result = get_publisher("dry_run").publish(g, "run-1")
     assert result.edges_published == len(g.data_flow_edges())
 
 

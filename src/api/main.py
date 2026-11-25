@@ -5,7 +5,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Query
+from fastapi import Depends, FastAPI, UploadFile, File, Form, Header, HTTPException, Query
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from langgraph.types import Command
@@ -24,7 +24,7 @@ from src.api.models import (
     PublishRequest, PublishResponse,
     HealthResponse,
 )
-from src.catalog.publisher import get_publisher
+from src.catalog.publisher import get_publisher, publishable_edges, unpublished_edges
 from src.scoring.confidence import score_graph, graph_confidence_summary
 from src.visualization.diagram_generator import (
     generate_mermaid, generate_graphviz_dot, generate_summary_html,
@@ -35,7 +35,10 @@ from src.sme.artifact_replies import (
     ArtifactReplyError, build_artifact_responses, classify_upload,
 )
 from src.graph.models import ConfidenceLevel
-from src.auth import authenticate, role_can_publish, role_can_review, role_for_user
+from src.auth import (
+    ROLE_RANK, AuthenticatedUser, authenticate, issue_token, role_can_publish,
+    role_can_review, role_for_user, verify_token,
+)
 from config.settings import settings
 
 # ---------------------------------------------------------------------------
@@ -135,7 +138,16 @@ def login(payload: LoginRequest):
     user = authenticate(payload.username, payload.password)
     if not user:
         raise HTTPException(status_code=401, detail="Invalid username or password")
-    return LoginResponse(username=user.username, role=user.role)
+    return LoginResponse(username=user.username, role=user.role, token=issue_token(user.username))
+
+
+def current_user(authorization: Optional[str] = Header(default=None)) -> AuthenticatedUser:
+    """Resolve the caller from `Authorization: Bearer <token>` issued by /auth/login."""
+    scheme, _, token = (authorization or "").partition(" ")
+    user = verify_token(token) if scheme.lower() == "bearer" else None
+    if not user:
+        raise HTTPException(status_code=401, detail="Sign in required: missing or invalid token")
+    return user
 
 
 # ---------------------------------------------------------------------------
@@ -273,6 +285,7 @@ def get_lineage(run_id: str):
             reviewed_by=e.reviewed_by,
             reviewed_at=e.reviewed_at,
             review_reason=e.review_reason,
+            stewardship_flag=e.stewardship_flag,
         )
         for e in graph.edges
     ]
@@ -287,7 +300,12 @@ def get_lineage(run_id: str):
     response_model=LineageReviewResponse,
     tags=["lineage"],
 )
-def review_lineage_edge(run_id: str, edge_id: str, payload: LineageReviewRequest):
+def review_lineage_edge(
+    run_id: str,
+    edge_id: str,
+    payload: LineageReviewRequest,
+    user: AuthenticatedUser = Depends(current_user),
+):
     """Persist an owner approval or rejection for one lineage edge."""
     values = _require_state(run_id)
     graph = values.get("lineage_graph")
@@ -296,33 +314,49 @@ def review_lineage_edge(run_id: str, edge_id: str, payload: LineageReviewRequest
     edge = next((item for item in graph.edges if item.id == edge_id), None)
     if not edge:
         raise HTTPException(status_code=404, detail=f"Lineage edge '{edge_id}' not found")
-    authenticated_role = role_for_user(payload.reviewer)
-    if authenticated_role != payload.role:
+    if (payload.reviewer and payload.reviewer != user.username) or (
+        payload.role and payload.role != user.role
+    ):
         raise HTTPException(status_code=403, detail="Reviewer identity and role do not match")
     if role_for_user(edge.reviewed_by) == "Data Owner":
         raise HTTPException(
             status_code=403,
             detail="This lineage decision is read-only after Data Owner approval",
         )
-    if not role_can_review(payload.role, role_for_user(edge.reviewed_by)):
+    if not role_can_review(user.role, role_for_user(edge.reviewed_by)):
         raise HTTPException(
             status_code=403,
             detail="A lower-ranked role cannot override the existing lineage decision",
         )
 
     decision = payload.decision.strip().lower()
-    if decision not in {"approve", "reject"}:
-        raise HTTPException(status_code=422, detail="Decision must be 'approve' or 'reject'")
+    if decision not in {"approve", "reject", "flag_stewardship"}:
+        raise HTTPException(
+            status_code=422,
+            detail="Decision must be 'approve', 'reject' or 'flag_stewardship'",
+        )
+    if decision == "flag_stewardship" and ROLE_RANK.get(user.role, 0) < ROLE_RANK["Domain Steward"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Only a Data Steward or Data Owner can set 'stewardship required'",
+        )
     if decision == "reject" and (not payload.reason or not payload.reason.strip()):
         raise HTTPException(status_code=422, detail="A rejection reason is required")
 
     reviewed_at = datetime.now(timezone.utc).isoformat()
-    edge.review_status = "approved" if decision == "approve" else "rejected"
-    edge.reviewed_by = payload.reviewer
+    if decision == "flag_stewardship":
+        # A flag is a steward decision, not an approval: the edge stays pending
+        # until the Data Owner decides, and the flag survives that decision.
+        edge.stewardship_flag = True
+        edge.review_status = "pending"
+    else:
+        edge.review_status = "approved" if decision == "approve" else "rejected"
+    edge.reviewed_by = user.username
     edge.reviewed_at = reviewed_at
     edge.review_reason = payload.reason
-    if decision == "approve":
-        edge.sme_approved_by = payload.reviewer
+    if decision == "approve" and user.role == "Data Owner":
+        # Only the Data Owner's approval is final, so only it locks the score.
+        edge.sme_approved_by = user.username
         edge.confidence = 0.95
         edge.confidence_level = ConfidenceLevel.CONFIRMED
 
@@ -330,7 +364,8 @@ def review_lineage_edge(run_id: str, edge_id: str, payload: LineageReviewRequest
         "step": "lineage_review",
         "edge_id": edge_id,
         "decision": decision,
-        "reviewer": payload.reviewer,
+        "reviewer": user.username,
+        "role": user.role,
         "reason": payload.reason,
         "ts": reviewed_at,
     }
@@ -345,6 +380,7 @@ def review_lineage_edge(run_id: str, edge_id: str, payload: LineageReviewRequest
         reviewed_by=edge.reviewed_by,
         reviewed_at=reviewed_at,
         review_reason=edge.review_reason,
+        stewardship_flag=edge.stewardship_flag,
         confidence=edge.confidence,
         confidence_level=edge.confidence_level.value,
     )
@@ -658,11 +694,15 @@ def publish_preview(
     publisher = DryRunPublisher(target_catalog=catalog)
     result = publisher.publish(graph, run_id)
 
-    return _publish_result_to_response(run_id, result)
+    return _publish_result_to_response(run_id, result, graph)
 
 
 @app.post("/runs/{run_id}/publish", response_model=PublishResponse, tags=["catalog"])
-async def publish_run(run_id: str, body: PublishRequest = PublishRequest()):
+async def publish_run(
+    run_id: str,
+    body: PublishRequest = PublishRequest(),
+    user: AuthenticatedUser = Depends(current_user),
+):
     """
     Publish the finalised lineage graph to the target catalog.
 
@@ -671,6 +711,8 @@ async def publish_run(run_id: str, body: PublishRequest = PublishRequest()):
 
     Returns the publish result including any errors and catalog URLs.
     """
+    if not role_can_publish(user.role):
+        raise HTTPException(status_code=403, detail="Only a Data Owner can publish lineage")
     values = _require_state(run_id)
     _require_status(
         values, "finalized", "visuals_ready", "published", "publish_failed",
@@ -680,23 +722,21 @@ async def publish_run(run_id: str, body: PublishRequest = PublishRequest()):
     graph = values.get("lineage_graph")
     if not graph:
         raise HTTPException(status_code=404, detail="No lineage graph to publish")
-    if not graph.edges or any(
-        edge.review_status != "approved"
-        or not role_can_publish(role_for_user(edge.reviewed_by))
-        for edge in graph.edges
-    ):
+    # Only Data Owner-approved edges are published; the rest are skipped and
+    # reported in `edges_not_published`.
+    if not publishable_edges(graph):
         raise HTTPException(
             status_code=403,
-            detail="All lineage edges must be approved by a Data Owner before publishing",
+            detail="No lineage edge has been approved by a Data Owner yet; nothing to publish",
         )
 
     publisher = get_publisher(body.catalog)
     result = await asyncio.to_thread(publisher.publish, graph, run_id)
 
-    return _publish_result_to_response(run_id, result)
+    return _publish_result_to_response(run_id, result, graph)
 
 
-def _publish_result_to_response(run_id: str, result) -> PublishResponse:
+def _publish_result_to_response(run_id: str, result, graph=None) -> PublishResponse:
     # Return the full payload so the UI can display a meaningful preview.
     payload_summary = result.payload or None
     return PublishResponse(
@@ -709,4 +749,5 @@ def _publish_result_to_response(run_id: str, result) -> PublishResponse:
         errors=result.errors,
         catalog_urls=result.catalog_urls,
         payload_summary=payload_summary,
+        edges_not_published=unpublished_edges(graph) if graph is not None else [],
     )

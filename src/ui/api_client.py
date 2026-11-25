@@ -7,9 +7,11 @@ from typing import Optional
 class LineageApiClient:
     """Thin synchronous wrapper around the FastAPI backend."""
 
-    def __init__(self, base_url: str) -> None:
+    def __init__(self, base_url: str, token: Optional[str] = None) -> None:
         self.base_url = base_url.rstrip("/")
         self._session = requests.Session()
+        if token:
+            self._session.headers["Authorization"] = f"Bearer {token}"
 
     # ------------------------------------------------------------------
     # Runs
@@ -97,16 +99,12 @@ class LineageApiClient:
         run_id: str,
         edge_id: str,
         decision: str,
-        reviewer: str,
-        role: str,
         reason: str = "",
     ) -> Optional[dict]:
         return self._post(
             f"/runs/{run_id}/lineage/edges/{edge_id}/review",
             {
                 "decision": decision,
-                "reviewer": reviewer,
-                "role": role,
                 "reason": reason or None,
             },
         )

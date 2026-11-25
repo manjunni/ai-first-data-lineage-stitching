@@ -14,10 +14,37 @@ from src.graph.models import (
 )
 from src.graph.stewardship import stewardship_required
 from config.settings import settings
+from src.auth import role_can_publish, role_for_user
 
 # ---------------------------------------------------------------------------
 # Result type
 # ---------------------------------------------------------------------------
+
+def is_publishable(edge) -> bool:
+    """An edge is published only once a Data Owner has approved it."""
+    return edge.review_status == "approved" and role_can_publish(role_for_user(edge.reviewed_by))
+
+
+def publishable_edges(graph: LineageGraph) -> list:
+    return [e for e in graph.data_flow_edges() if is_publishable(e)]
+
+
+def unpublished_edges(graph: LineageGraph) -> list[dict]:
+    """Data-flow edges skipped by the publish gate, with the reason."""
+    out = []
+    for e in graph.data_flow_edges():
+        if is_publishable(e):
+            continue
+        src, tgt = graph.nodes.get(e.source_id), graph.nodes.get(e.target_id)
+        out.append({
+            "edge_id": e.id,
+            "source": src.name if src else e.source_id,
+            "target": tgt.name if tgt else e.target_id,
+            "review_status": e.review_status,
+            "reason": "rejected" if e.review_status == "rejected" else "pending Data Owner approval",
+        })
+    return out
+
 
 @dataclass
 class PublishResult:
@@ -118,7 +145,7 @@ class AlationPublisher(CatalogPublisher):
             catalog=self.catalog_name,
             run_id=run_id,
             nodes_published=len(graph.nodes),
-            edges_published=sum(e.review_status != "rejected" for e in graph.data_flow_edges()),
+            edges_published=len(publishable_edges(graph)),
             payload=payload,
         )
 
@@ -188,7 +215,7 @@ class CollibraPublisher(CatalogPublisher):
             catalog=self.catalog_name,
             run_id=run_id,
             nodes_published=len(graph.nodes),
-            edges_published=sum(e.review_status != "rejected" for e in graph.data_flow_edges()),
+            edges_published=len(publishable_edges(graph)),
             payload=payload,
         )
 
@@ -278,7 +305,7 @@ class DryRunPublisher(CatalogPublisher):
             catalog=f"dry_run:{self.target_catalog}",
             run_id=run_id,
             nodes_published=len(graph.nodes),
-            edges_published=sum(e.review_status != "rejected" for e in graph.data_flow_edges()),
+            edges_published=len(publishable_edges(graph)),
             payload=payload,
         )
 
@@ -316,7 +343,7 @@ def _graph_to_alation_payload(graph: LineageGraph, run_id: str) -> dict:
     stewardship = _stewardship_by_node(graph)
 
     for edge in graph.data_flow_edges():
-        if edge.review_status == "rejected":
+        if not is_publishable(edge):
             continue
         src = graph.nodes.get(edge.source_id)
         tgt = graph.nodes.get(edge.target_id)
@@ -341,6 +368,8 @@ def _graph_to_alation_payload(graph: LineageGraph, run_id: str) -> dict:
                 for mapping in edge.column_mappings
             ],
         }
+        if edge.stewardship_flag:
+            item["stewardship_status"] = "required"
         if edge.sme_approved_by:
             item["dataflow"]["description"] += f". SME-approved by: {edge.sme_approved_by}"
 
@@ -349,7 +378,7 @@ def _graph_to_alation_payload(graph: LineageGraph, run_id: str) -> dict:
     return {
         "run_id": run_id,
         "node_count": len(graph.nodes),
-        "edge_count": sum(e.review_status != "rejected" for e in graph.data_flow_edges()),
+        "edge_count": len(publishable_edges(graph)),
         "lineage": lineage_items,
     }
 
@@ -432,7 +461,7 @@ def _graph_to_collibra_payload(graph: LineageGraph, run_id: str) -> dict:
 
     relations = []
     for edge in graph.data_flow_edges():
-        if edge.review_status == "rejected":
+        if not is_publishable(edge):
             continue
         src_ext = node_to_ext.get(edge.source_id)
         tgt_ext = node_to_ext.get(edge.target_id)
@@ -449,6 +478,7 @@ def _graph_to_collibra_payload(graph: LineageGraph, run_id: str) -> dict:
                 f"run {run_id}"
             ),
             "sme_approved_by":    edge.sme_approved_by or "",
+            "stewardship_status": "required" if edge.stewardship_flag else "",
             "system_boundary":    edge.system_boundary or "",
             "column_mappings": [
                 _column_mapping_payload(mapping, edge.sme_approved_by)

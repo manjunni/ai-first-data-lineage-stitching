@@ -74,6 +74,7 @@ class LineageEdge(BaseModel):
     reviewed_by: Optional[str] = None
     reviewed_at: Optional[str] = None
     review_reason: Optional[str] = None
+    stewardship_flag: bool = False  # Data Steward marked "stewardship required"
     audit_trail: list[dict] = Field(default_factory=list)
 
 

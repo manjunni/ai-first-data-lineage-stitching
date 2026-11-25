@@ -65,6 +65,7 @@ src/
 │   └── diagram_generator.py — Mermaid (subgraphs, classDef, linkStyle) + Graphviz DOT (clusters, colours) + HTML summary
 ├── catalog/
 │   └── publisher.py        — AlationPublisher (Integration API v1), CollibraPublisher (REST API v2), DryRunPublisher, PublishResult
+├── auth.py                 — Role ranks, session tokens (issue_token/verify_token), role_can_review/publish
 ├── api/
 │   ├── main.py             — FastAPI: 14 routes, async agent calls, email webhook
 │   └── models.py           — Pydantic request/response models
@@ -74,7 +75,7 @@ src/
     └── components.py       — Mermaid renderer, status badges, workflow timeline, legend
 config/
 └── settings.py             — Pydantic Settings (all env vars)
-tests/                      — 508 tests, all passing
+tests/                      — 517 tests, all passing
 ```
 
 ---
@@ -171,6 +172,14 @@ Scores are assigned at finalization (not at parse time) so they reflect the full
 - Replies are parsed via **`[REF:gap-uuid]: answer` regex** — deterministic, no LLM needed for matching.
 - Structured answer extraction (LLM) and graph update are in `response_processor.py`, with a handler per gap type.
 
+### Approval hierarchy & publish gate
+Roles rank Analyst 1 < SME 2 < Domain Steward 3 < Data Owner 4 (`src/auth.py`, users from `LINEAGE_USERS_JSON`). Every role may make an initial decision on an edge; an equal or higher rank may override the previous reviewer, a lower rank may not (403). Nothing is final or published until the Data Owner approves. Four rules implement this:
+
+1. **Per-edge publish gate** — `POST /runs/{id}/publish` no longer all-or-nothing. It publishes only edges with `review_status == "approved"` whose reviewer is a Data Owner (`is_publishable` / `publishable_edges` in `catalog/publisher.py`); Alation, Collibra and dry-run payloads (and `edges_published` / `edge_count`) all use the same filter, so pending and rejected edges are never serialised. Skipped edges come back in `PublishResponse.edges_not_published` (`edge_id`, `source`, `target`, `review_status`, `reason`). 403 only when no edge is Data Owner-approved. `/publish-preview` shows the same filtered payload. After the Data Owner approves or rejects, the edge is read-only for everyone (including the Data Owner); a Data Owner rejection never blocks publishing the other edges.
+2. **Stewardship flag** — the review endpoint takes a third decision, `flag_stewardship` (Data Steward and Data Owner only; lower roles get 403). It sets `LineageEdge.stewardship_flag`, leaves the edge `pending` (a flag is not an approval) and survives the later Data Owner decision. Published edges carry `stewardship_status: "required"` (Alation item / Collibra relation). Shown in the UI as an info banner and a "Stewardship required" button.
+3. **Verified identity** — `/auth/login` returns an HMAC-signed bearer token (8 h TTL, signed with `AUTH_SECRET`, falling back to a hash of `LINEAGE_USERS_JSON`; set `AUTH_SECRET` in production). `review` and `publish` require `Authorization: Bearer <token>` (401 otherwise) and take the reviewer and role from the token, re-read from config on every call. `reviewer` / `role` in the review body are now optional and must match the token if sent (403 otherwise). Publishing requires the Data Owner role (403 for others). The Streamlit client stores the token at login and sends it automatically.
+4. **Confidence only locks on Data Owner approval** — only a Data Owner approval sets `sme_approved_by`, confidence 0.95 and `CONFIRMED`. Analyst/SME/Steward approvals record the decision (`reviewed_by`, `review_status`) but leave the score unchanged, so a non-final approval no longer looks confirmed. (SME email replies still confirm edges through `response_processor`; that is separate from the review hierarchy and does not set `review_status`.)
+
 ### Catalog publishing
 - `DryRunPublisher` serialises to the target format without HTTP calls — used as default and for preview.
 - Collibra asset `external_id` is a **deterministic `uuid5`** from `node.full_path` — repeat runs update rather than duplicate assets.
@@ -195,7 +204,9 @@ Scores are assigned at finalization (not at parse time) so they reflect the full
 | GET | `/runs/{id}/confidence` | Confidence statistics |
 | GET | `/runs/{id}/audit` | Audit trail |
 | GET | `/runs/{id}/publish-preview` | Dry-run payload preview |
-| POST | `/runs/{id}/publish` | Publish to catalog |
+| POST | `/auth/login` | Returns `{username, role, token}` |
+| POST | `/runs/{id}/lineage/edges/{edge_id}/review` | Approve / reject / `flag_stewardship` (bearer token) |
+| POST | `/runs/{id}/publish` | Publish Data Owner-approved edges (Data Owner token); response lists `edges_not_published` |
 
 ---
 

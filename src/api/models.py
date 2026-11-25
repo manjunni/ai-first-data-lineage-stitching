@@ -72,6 +72,7 @@ class EdgeResponse(BaseModel):
     reviewed_by: Optional[str] = None
     reviewed_at: Optional[str] = None
     review_reason: Optional[str] = None
+    stewardship_flag: bool = False  # Data Steward marked "stewardship required"
 
 
 class LineageGraphResponse(BaseModel):
@@ -182,9 +183,10 @@ class ConfidenceSummaryResponse(BaseModel):
 
 
 class LineageReviewRequest(BaseModel):
-    decision: str = Field(description="approve or reject")
-    reviewer: str = Field(min_length=1)
-    role: str = Field(min_length=1)
+    decision: str = Field(description="approve, reject, or flag_stewardship (Data Steward and above)")
+    # Identity comes from the bearer token; if supplied these must match it.
+    reviewer: Optional[str] = None
+    role: Optional[str] = None
     reason: Optional[str] = None
 
 
@@ -196,6 +198,7 @@ class LoginRequest(BaseModel):
 class LoginResponse(BaseModel):
     username: str
     role: str
+    token: str
 
 
 class LineageReviewResponse(BaseModel):
@@ -205,6 +208,7 @@ class LineageReviewResponse(BaseModel):
     reviewed_by: str
     reviewed_at: str
     review_reason: Optional[str]
+    stewardship_flag: bool = False
     confidence: float
     confidence_level: str
 
@@ -238,6 +242,7 @@ class PublishResponse(BaseModel):
     errors: list[str]
     catalog_urls: list[str]
     payload_summary: Optional[dict]
+    edges_not_published: list[dict] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
