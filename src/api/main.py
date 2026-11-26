@@ -671,6 +671,16 @@ def get_audit(run_id: str):
     return {"run_id": run_id, "audit_trail": values.get("audit_trail", [])}
 
 
+@app.get("/runs/{run_id}/governance", tags=["runs"])
+def get_governance(run_id: str):
+    """Evidence of the trust controls applied to this run (AI vs human, publish gate)."""
+    from src.governance import build_governance_summary
+    values = _require_state(run_id)
+    return build_governance_summary(
+        run_id, values.get("lineage_graph"), values.get("audit_trail", []), values.get("gaps", []),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Catalog publishing
 # ---------------------------------------------------------------------------

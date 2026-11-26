@@ -116,6 +116,9 @@ class LineageApiClient:
     def get_audit(self, run_id: str) -> Optional[dict]:
         return self._get(f"/runs/{run_id}/audit")
 
+    def get_governance(self, run_id: str) -> Optional[dict]:
+        return self._get(f"/runs/{run_id}/governance")
+
     # ------------------------------------------------------------------
     # Catalog publishing
     # ------------------------------------------------------------------

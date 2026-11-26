@@ -1329,6 +1329,46 @@ def _render_publish_result(result: dict) -> None:
 # Page: Audit Trail
 # ---------------------------------------------------------------------------
 
+def _render_governance(run_id: str) -> None:
+    """Evidence of the trust controls applied to this run."""
+    gov = _api_call(client().get_governance, run_id)
+    if not gov:
+        return
+    llm, ev = gov["llm"], gov["evidence"]
+    human, gate = gov["human_oversight"], gov["publish_gate"]
+
+    st.subheader("🛡️ Governance evidence")
+    metric_row([
+        ("AI-inferred edges", str(ev["ai_inferred"]), None),
+        ("Deterministic edges", str(ev["deterministic"]), None),
+        ("Human-confirmed edges", str(ev["human_confirmed"]), None),
+        ("Open gaps", str(gov["open_gaps"]), None),
+    ])
+    metric_row([
+        ("LLM calls", str(llm["calls"]), None),
+        ("Fell back to rules", str(llm["fallbacks_to_deterministic"]), None),
+        ("Human decisions", str(human["decisions"]), None),
+        ("SME replies", str(human["sme_replies"]), None),
+    ])
+    metric_row([
+        ("Publishable (Data Owner approved)", str(gate["publishable"]), None),
+        ("Withheld by gate", str(gate["withheld"]), None),
+        ("Stewardship flagged", str(gate["stewardship_flagged"]), None),
+        ("Audit entries", str(gov["audit_entries"]), None),
+    ])
+    details = []
+    if llm["models"]:
+        details.append(f"Models used: {', '.join(llm['models'])} · {llm['total_tokens']} tokens")
+    if human["by_role"]:
+        details.append("Decisions by role: " + ", ".join(f"{r} {n}" for r, n in human["by_role"].items()))
+    if gate["withheld"]:
+        details.append(f"Withheld: {gate['withheld_pending']} pending Data Owner approval, "
+                       f"{gate['withheld_rejected']} rejected")
+    if details:
+        st.caption(" · ".join(details))
+    st.divider()
+
+
 def page_audit_trail() -> None:
     section_header("📜 Audit Trail",
                    "Full history of every action taken during this run")
@@ -1336,6 +1376,8 @@ def page_audit_trail() -> None:
     run_id = _require_run()
     if not run_id:
         return
+
+    _render_governance(run_id)
 
     audit = _api_call(client().get_audit, run_id)
     if not audit:
