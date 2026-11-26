@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from config.settings import settings
+from src.llm_client import active_model_name
 
 
 def extract_token_usage(response: Any) -> dict[str, Optional[int]]:
@@ -57,7 +57,7 @@ def make_usage_event(
         "execution_mode": execution_mode,
         "outcome": outcome,
         "llm_called": llm_called,
-        "model": settings.azure_openai_deployment if llm_called else None,
+        "model": active_model_name() if llm_called else None,
         **usage,
         "artifact": artifact,
         "gap_id": gap_id,

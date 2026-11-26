@@ -13,6 +13,7 @@ from src.sme.response_processor import apply_responses_to_graph
 
 def test_chat_model_uses_openai_compatible_endpoint_settings():
     with patch("src.llm_client.ChatOpenAI") as chat_openai, \
+         patch("src.llm_client.settings.llm_provider", "openai"), \
          patch("src.llm_client.settings.azure_openai_endpoint", "https://example.test/v1"), \
          patch("src.llm_client.settings.azure_openai_api_key", "test-key"), \
          patch("src.llm_client.settings.azure_openai_deployment", "test-model"):
@@ -165,3 +166,22 @@ def test_sme_response_without_llm_records_deterministic_processing():
 
     assert events[0]["execution_mode"] == "deterministic"
     assert events[0]["llm_called"] is False
+
+
+def test_chat_model_anthropic_provider():
+    import sys
+    fake_mod = MagicMock()
+    with patch.dict(sys.modules, {"langchain_anthropic": fake_mod}), \
+         patch("src.llm_client.settings.llm_provider", "anthropic"), \
+         patch("src.llm_client.settings.anthropic_api_key", "ak"), \
+         patch("src.llm_client.settings.anthropic_model", "claude-x"):
+        create_chat_model(temperature=0)
+
+    fake_mod.ChatAnthropic.assert_called_once_with(api_key="ak", model="claude-x")
+
+
+def test_chat_model_unknown_provider_raises():
+    import pytest
+    with patch("src.llm_client.settings.llm_provider", "bogus"):
+        with pytest.raises(ValueError):
+            create_chat_model()
