@@ -306,7 +306,7 @@ def merge_response_artifacts_node(state: LineageState) -> dict:
                       "parser": type(parser).__name__, "nodes": len(fragment.nodes),
                       "edges": len(fragment.edges), "sme": sme, "ts": _now()})
         audit.append(usage)
-        if not fragment.edges:
+        if not fragment.edges and not fragment.raw_metadata.get("feed_status"):
             audit.append({"step": "parse_response_artifact", "artifact": name,
                           "warning": "artifact yielded no lineage edges", "ts": _now()})
             continue

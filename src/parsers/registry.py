@@ -10,10 +10,14 @@ from src.parsers.dlt_parser import DltParser
 from src.parsers.uc_catalog_parser import UcCatalogParser
 from src.parsers.pbi_parser import PbiParser
 from src.parsers.adf_parser import AdfParser
+from src.parsers.control_table_parser import ControlTableParser
+from src.parsers.text_doc_parser import TextDocParser
 
 # Order matters: the first parser whose can_parse() accepts the artifact wins.
 PARSERS: list[BaseParser] = [
     SqlParser(), NotebookParser(), DltParser(), UcCatalogParser(), PbiParser(), AdfParser(),
+    ControlTableParser(),
+    TextDocParser(),  # last: only claims documents no code/JSON parser wants
 ]
 
 

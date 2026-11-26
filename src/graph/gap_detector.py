@@ -26,6 +26,8 @@ def detect_gaps(graph: LineageGraph) -> list[Gap]:
     - low_confidence_edge:    edge (especially cross-system) with confidence < threshold
     - contradictory_paths:    two edges with the same (source, target) pair but
                               different transformation descriptions
+    - conflicting_feed_status: two sources (e.g. runbook vs control table) disagree on
+                              whether a feed is live
     - opaque_transformation:  edges built through imported helper functions whose code
                               was never uploaded (hidden inputs and logic)
     - isolated_subgraph:      connected component with no ADLS or known root node
@@ -42,6 +44,7 @@ def detect_gaps(graph: LineageGraph) -> list[Gap]:
     gaps.extend(_contradictory_paths(graph))
     gaps.extend(_opaque_transformations(graph))
     gaps.extend(_conflicting_producers(graph))
+    gaps.extend(_conflicting_feed_status(graph))
     gaps.extend(_stewardship_required(graph))
     gaps.extend(_isolated_subgraphs(graph, G))
 
@@ -68,6 +71,27 @@ def _stewardship_required(graph: LineageGraph) -> list[Gap]:
                 f"'{node.name}' ({node.description or node.full_path}) has no producing "
                 f"artifact and no declared producer.{steward_note} Who delivers this data "
                 f"and how (system, team, manual upload)?"
+            ),
+        ))
+    return gaps
+
+
+def _conflicting_feed_status(graph: LineageGraph) -> list[Gap]:
+    """A feed one source calls live and another inactive; never auto-resolved."""
+    gaps = []
+    for e in graph.open_status_conflicts():
+        src, tgt = graph.nodes.get(e.source_id), graph.nodes.get(e.target_id)
+        says = " | ".join(
+            f"{c.artifact} says {c.status.upper()}" + (f" ({c.detail})" if c.detail else "")
+            for c in e.status_claims
+        )
+        gaps.append(Gap(
+            gap_type="conflicting_feed_status",
+            edge_id=e.id,
+            node_id=e.target_id,
+            description=(
+                f"Sources disagree on whether '{src.name if src else e.source_id}' → "
+                f"'{tgt.name if tgt else e.target_id}' is live: {says}. Is this feed live?"
             ),
         ))
     return gaps

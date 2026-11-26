@@ -128,7 +128,7 @@ def test_artifact_that_does_not_cover_gap_keeps_it_open():
 
 def test_unparseable_artifact_is_reported_not_fatal():
     g, a, b = _base_graph()
-    resp = build_artifact_responses({"filename": "notes.md", "content": "hello"}, None, "r1")
+    resp = build_artifact_responses({"filename": "notes.xyz", "content": "hello"}, None, "r1")
     out = merge_response_artifacts_node(_state(g, [], resp))
     assert "lineage_graph" not in out
     assert out["audit_trail"][0]["warning"] == "no parser found"

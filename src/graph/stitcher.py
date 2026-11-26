@@ -7,7 +7,7 @@ import networkx as nx
 
 from src.graph.models import (
     LineageFragment, LineageGraph, LineageNode, LineageEdge, SystemType, ConfidenceLevel,
-    ProducerClaim, ProducerConflict,
+    ProducerClaim, ProducerConflict, StatusClaim,
 )
 from src.graph.paths import (
     adls_display_name, adls_location_key, is_adls_url, is_templated, normalise_location,
@@ -190,11 +190,24 @@ def stitch_fragments(
 
     # Pass 3: resolve templated names (f-strings, parameterised ADF paths)
     # against concrete nodes, e.g. pos_{country}_transactions → pos_nl_transactions.
+    # Remember templated ADLS landing nodes before expansion removes them: a
+    # control-table row later names the concrete landing path from one of them.
+    graph.feed_landing_templates = [
+        n.model_copy(deep=True) for n in graph.nodes.values()
+        if n.system == SystemType.ADLS and is_templated(n.full_path)
+    ]
+    known_templates = {n.full_path for n in graph.feed_landing_templates}
+    for f in fragments:  # a re-merge carries the templates the first stitch saw
+        for n in f.raw_metadata.get("landing_templates") or []:
+            if n.full_path not in known_templates:
+                graph.feed_landing_templates.append(n)
+                known_templates.add(n.full_path)
     created = _expand_templates(graph)
     evidenced_ids |= created
 
     _drop_unconnected_catalog_nodes(graph, evidenced_ids)
     _apply_catalog_declared_producers(graph, [*context, *fragments])
+    _apply_feed_claims(graph, [*context, *fragments])
     graph.producer_conflicts = _detect_producer_conflicts(
         graph, [*context, *fragments], orchestration_by_fragment,
     )
@@ -225,7 +238,7 @@ def merge_fragments_into_graph(
         artifact_type="graph_snapshot",
         nodes=[n.model_copy(deep=True) for n in graph.nodes.values()],
         edges=[e.model_copy(deep=True) for e in graph.edges],
-        raw_metadata={"graph_snapshot": True},
+        raw_metadata={"graph_snapshot": True, "landing_templates": list(graph.feed_landing_templates)},
     )
     merged = stitch_fragments([snapshot, *new_fragments], context_fragments=prior_fragments)
     merged.helper_modules = dict(graph.helper_modules)
@@ -241,6 +254,70 @@ def merge_fragments_into_graph(
         elif old.target_id in merged.nodes:
             merged.producer_conflicts.append(old)
     return merged
+
+
+def _landing_node(graph: LineageGraph, claim: dict, create: bool) -> LineageNode | None:
+    """Concrete ADLS landing node for a feed claim, from a landing template + the claim's row."""
+    row = {k.lower(): v for k, v in (claim.get("row") or {}).items() if v}
+    # Notebooks say {country}, ADF/control tables say country_code: same key.
+    for a, b in (("country", "country_code"), ("country_code", "country")):
+        if a in row and b not in row:
+            row[b] = row[a]
+    for tmpl in graph.feed_landing_templates:
+        names = {m.group(1) for m in PLACEHOLDER_RE.finditer(tmpl.full_path)}
+        if not names or not all(n.lower() in row for n in names):
+            continue
+        path = _substitute(tmpl.full_path, {n: row[n.lower()] for n in names})
+        if is_templated(path):
+            continue
+        existing = next((n for n in graph.nodes.values() if n.full_path == path), None)
+        if existing or not create:
+            return existing
+        node = LineageNode(
+            name=adls_display_name(path) if is_adls_url(path) else path, system=tmpl.system,
+            full_path=path, owner=tmpl.owner,
+            description=_substitute(tmpl.description, {n: row[n.lower()] for n in names}) if tmpl.description else None,
+        )
+        graph.nodes[node.id] = node
+        return node
+    return None
+
+
+def _apply_feed_claims(graph: LineageGraph, fragments: list[LineageFragment]) -> None:
+    """
+    Attach feed-status claims (control tables, runbooks) to ``source system →
+    landing path`` edges. A claim naming its source system creates that edge
+    (the control table is the declaration); a claim without one (a runbook row)
+    only attaches to an existing external-fed edge into the same landing node.
+    Disagreeing claims later raise a ``conflicting_feed_status`` gap.
+    """
+    claims = [c for f in fragments for c in (f.raw_metadata.get("feed_status") or []) if c.get("status")]
+    if not claims:
+        return
+    for c in sorted(claims, key=lambda c: not c.get("source_system")):
+        landing = _landing_node(graph, c, create=bool(c.get("source_system")))
+        if landing is None:
+            continue
+        if c.get("source_system"):
+            path = external_path(c["source_system"])
+            src = next((n for n in graph.nodes.values() if n.full_path == path), None)
+            if src is None:
+                src = make_external_node(c["source_system"], description=f"Source system for feed {c.get('label')}")
+                graph.nodes[src.id] = src
+            edge = next((e for e in graph.edges if e.source_id == src.id and e.target_id == landing.id), None)
+            if edge is None:
+                edge = declared_edge(src, landing, f"control table {c['artifact']}")
+                graph.edges.append(edge)
+            targets = [edge]
+        else:
+            targets = [e for e in graph.data_flow_edges() if e.target_id == landing.id
+                       and graph.nodes[e.source_id].full_path.startswith("ext://")]
+        for e in targets:
+            if any(x.artifact == c["artifact"] and x.status == c["status"] for x in e.status_claims):
+                continue
+            e.status_claims.append(StatusClaim(artifact=c["artifact"], status=c["status"], detail=c.get("detail")))
+            if e.status_resolved in ("live", "inactive") and c["status"] != e.status_resolved:
+                e.status_resolved = None  # a new source contradicting the SME's answer re-opens it
 
 
 def _apply_catalog_declared_producers(graph: LineageGraph, fragments: list[LineageFragment]) -> None:

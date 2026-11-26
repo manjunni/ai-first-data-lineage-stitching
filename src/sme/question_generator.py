@@ -64,6 +64,11 @@ _TEMPLATES: dict[str, str] = {
         "Which one is live in production? Please reply with the notebook/file name "
         "(or 'both' if they legitimately write different parts of the table)."
     ),
+    "conflicting_feed_status": (
+        "Our sources disagree about the feed '{source_name}' → '{target_name}': {claims}. "
+        "Is this feed live in production? Please reply 'live' or 'inactive' (or name the "
+        "document you trust, or 'both' if they describe different things)."
+    ),
     "opaque_transformation": (
         "The code that builds '{node_name}' calls helper functions we cannot see: {helpers}. "
         "What tables or files do they read, and what do they do to the data (joins, filters, "
@@ -244,6 +249,20 @@ def _fill_template(gap: Gap, graph: LineageGraph) -> tuple[str, str]:
                         ev.append(f"Unity Catalog shows {c.artifact} wrote the table last")
                 evidence = (". ".join(ev) + ". ") if ev else ""
                 return tpl.format(node_name=node.full_path, claims=claims, evidence=evidence), context
+
+        elif gap.gap_type == "conflicting_feed_status":
+            edge = _find_edge(gap.edge_id, graph)
+            if edge:
+                src, tgt = graph.nodes.get(edge.source_id), graph.nodes.get(edge.target_id)
+                claims = "; ".join(
+                    f"{c.artifact} says {c.status}" + (f" ({c.detail})" if c.detail else "")
+                    for c in edge.status_claims
+                )
+                return tpl.format(
+                    source_name=src.name if src else "unknown",
+                    target_name=tgt.name if tgt else "unknown",
+                    claims=claims,
+                ), context
 
         elif gap.gap_type == "opaque_transformation":
             node = graph.nodes.get(gap.node_id or "")

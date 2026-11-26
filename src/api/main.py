@@ -32,7 +32,8 @@ from src.visualization.diagram_generator import (
 from src.sme.email_handler import parse_email_responses, parse_responses_from_text
 from src.sme.file_handlers import extract_text_from_file, FileHandlerError
 from src.sme.artifact_replies import (
-    ArtifactReplyError, build_artifact_responses, classify_upload,
+    ArtifactReplyError, build_artifact_responses, classify_upload, feed_table_artifact,
+    DOC_EXTENSIONS, MAX_ARTIFACT_BYTES,
 )
 from src.graph.models import ConfidenceLevel
 from src.auth import (
@@ -177,9 +178,20 @@ async def start_run(
     artifacts = []
     for i, upload in enumerate(files):
         content = await upload.read()
+        if upload.filename.lower().endswith(DOC_EXTENSIONS):
+            # Text documents: convert to text up front (never executed); cap the size
+            # because the LLM reads them.
+            if len(content) > MAX_ARTIFACT_BYTES:
+                raise HTTPException(status_code=413, detail=f"'{upload.filename}' is larger than {MAX_ARTIFACT_BYTES} bytes")
+            try:
+                text = extract_text_from_file(upload.filename, content)
+            except FileHandlerError as exc:
+                raise HTTPException(status_code=422, detail=f"Cannot read '{upload.filename}': {exc}")
+        else:
+            text = content.decode("utf-8", errors="replace")
         artifacts.append({
             "filename":      upload.filename,
-            "content":       content.decode("utf-8", errors="replace"),
+            "content":       text,
             "artifact_type": type_hints[i] if i < len(type_hints) else None,
         })
 
@@ -524,6 +536,9 @@ async def submit_sme_responses_files(
                         artifact, sme_email, run_id, explicit_gap_ids=explicit,
                     ))
                     continue
+                extra = feed_table_artifact(file.filename, file_bytes)
+                if extra:
+                    all_responses.extend(build_artifact_responses(extra, sme_email, run_id))
                 file_text = extract_text_from_file(file.filename, file_bytes)
                 file_responses = parse_responses_from_text(
                     file_text,

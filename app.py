@@ -531,9 +531,10 @@ def page_new_run() -> None:
     with st.form("new_run_form"):
         st.subheader("1. Upload artifacts")
         uploaded = st.file_uploader(
-            "SQL scripts, Databricks notebooks, DLT pipelines, ADF pipeline JSON",
+            "SQL scripts, notebooks, DLT pipelines, ADF/Power BI JSON, ETL control tables (.csv), "
+            "and text documents (.txt, .md, .docx, .pdf, .xlsx)",
             accept_multiple_files=True,
-            type=["sql", "ipynb", "py", "json"],
+            type=["sql", "ipynb", "py", "json", "csv", "txt", "md", "docx", "pdf", "xlsx"],
         )
 
         st.subheader("2. Configuration")
@@ -546,7 +547,7 @@ def page_new_run() -> None:
         )
         artifact_types_hint = col_types.text_input(
             "Artifact type hints (optional)",
-            placeholder="sql,notebook,dlt,adf  (one per file, in order)",
+            placeholder="sql,notebook,dlt,adf,text  (one per file, in order)",
             help="Leave blank for auto-detection. Use this to disambiguate e.g. a .json that is an ADF pipeline.",
         )
 

@@ -43,6 +43,13 @@ class ColumnMapping(BaseModel):
     sme_approved_by: Optional[str] = None
 
 
+class StatusClaim(BaseModel):
+    """One source's statement about whether a feed is live (e.g. runbook vs control table)."""
+    artifact: str
+    status: str                      # "live" | "inactive"
+    detail: Optional[str] = None     # e.g. "is_active=0, go-live 2026-09-14; Onboarding - not live"
+
+
 class LineageEdge(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     source_id: str
@@ -70,6 +77,12 @@ class LineageEdge(BaseModel):
     evidence: Optional[str] = None         # artifact name / SME name
     sme_approved_by: Optional[str] = None
     column_mappings: list[ColumnMapping] = Field(default_factory=list)
+    # Feed-status evidence from documents / control tables. Two sources that
+    # disagree (live vs inactive) raise a ``conflicting_feed_status`` gap until
+    # an SME says which is right; the agent never picks one itself.
+    status_claims: list[StatusClaim] = Field(default_factory=list)
+    status_resolved: Optional[str] = None      # "live" | "inactive" | "both"
+    status_resolved_by: Optional[str] = None
     review_status: str = "pending"
     reviewed_by: Optional[str] = None
     reviewed_at: Optional[str] = None
@@ -118,6 +131,13 @@ class LineageGraph(BaseModel):
     # Helper-module sources SMEs supplied (filename -> python source). Kept so a
     # notebook can be re-evaluated with every helper known so far.
     helper_modules: dict[str, str] = Field(default_factory=dict)
+    # Templated ADLS landing nodes (e.g. ".../pos/{country_code:upper}") seen before
+    # template expansion, so a control-table row can later name its concrete landing path.
+    feed_landing_templates: list[LineageNode] = Field(default_factory=list)
+
+    def open_status_conflicts(self) -> list["LineageEdge"]:
+        return [e for e in self.data_flow_edges()
+                if len({c.status for c in e.status_claims}) > 1 and not e.status_resolved]
 
     def open_conflicts(self) -> list[ProducerConflict]:
         return [c for c in self.producer_conflicts if not c.resolved_artifact]
@@ -133,7 +153,8 @@ class LineageGraph(BaseModel):
     def contested_edge_ids(self) -> set[str]:
         """Edges into a target whose producer is still disputed."""
         targets = {c.target_id for c in self.open_conflicts()}
-        return {e.id for e in self.edges if e.target_id in targets}
+        ids = {e.id for e in self.edges if e.target_id in targets}
+        return ids | {e.id for e in self.open_status_conflicts()}
 
     def add_fragment(self, fragment: LineageFragment) -> None:
         for node in fragment.nodes:

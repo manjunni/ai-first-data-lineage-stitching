@@ -11,8 +11,10 @@ controls for the selected run.
 | Design | Approval hierarchy | Analyst < SME < Domain Steward < Data Owner; a lower rank cannot override a higher one (403) | `src/auth.py`, `/review` |
 | Design | Publish gate | Only edges approved by a Data Owner reach the catalog; pending and rejected edges are never serialised and are listed in `edges_not_published` | `src/catalog/publisher.py` |
 | Design | No guessing | Conflicting producers, external sources and opaque helpers are escalated as gaps; the agent never picks a winner | `src/graph/gap_detector.py`, `stewardship.py` |
+| Design | Conflicting evidence is escalated | A runbook and a control table that disagree on whether a feed is live raise `conflicting_feed_status`; only an SME reply settles it, and the agent never picks a side | `src/graph/stitcher.py`, `gap_detector.py` |
 | Design | Confidence only locks on Data Owner approval | An AI score cannot look "confirmed" without a final human decision | `src/scoring/confidence.py` |
 | **Build** | Deterministic first, LLM as fallback | sqlglot / Python `ast` / JSON traversal run first; the LLM only fills gaps | `src/parsers/*` |
+| Build | Documents are AI-inferred, capped and never executed | Prose from `.docx/.pdf/.txt` is extracted at upload (5 MB cap) and only the LLM-extracted edges score 0.60; feed-status tables are read deterministically | `src/parsers/text_doc_parser.py` |
 | Build | Artifacts are parsed, never executed | Uploaded scripts and notebooks cannot run code; 5 MB cap on SME reply artifacts | `src/sme/artifact_replies.py` |
 | Build | Deterministic reply matching | `[REF:gap-id]` regex, not an LLM, decides which gap a reply answers | `src/sme/email_handler.py` |
 | Build | Test coverage | Permission rules, gate and scoring are covered by the test suite | `tests/` |

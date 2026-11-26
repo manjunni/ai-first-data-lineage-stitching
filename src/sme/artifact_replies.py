@@ -15,7 +15,8 @@ from typing import Optional
 from src.parsers.registry import find_parser
 
 MAX_ARTIFACT_BYTES = 5 * 1024 * 1024
-ARTIFACT_EXTENSIONS = (".py", ".sql", ".ipynb", ".json", ".bim", ".pbir")
+ARTIFACT_EXTENSIONS = (".py", ".sql", ".ipynb", ".json", ".bim", ".pbir", ".csv")
+DOC_EXTENSIONS = (".txt", ".md", ".docx", ".pdf", ".xlsx")
 _ALWAYS_ARTIFACT = (".py", ".sql", ".ipynb")
 
 # "# REF: <gap-id>" / "-- REF: <gap-id>" / "[REF:<gap-id>]" anywhere in the first lines.
@@ -61,8 +62,31 @@ def classify_upload(filename: str, content: bytes) -> tuple[str, Optional[dict]]
             return "artifact", artifact
         if lower.endswith(".json"):
             return "text", None
-        raise ArtifactReplyError(f"'{filename}' is not a recognised Power BI / ADF / catalog definition.")
+        raise ArtifactReplyError(
+            f"'{filename}' is not a recognised Power BI / ADF / catalog definition or ETL control table."
+        )
     return "text", None
+
+
+def feed_table_artifact(filename: str, content: bytes) -> Optional[dict]:
+    """
+    A text reply (.docx/.txt/.pdf/.xlsx) that also carries a feed-status table
+    (e.g. a runbook's "Feeds as of this version") is *additionally* an artifact:
+    the rows are read deterministically as live/inactive claims. The text is still
+    processed as an SME answer; this never uses the LLM.
+    """
+    if not filename.lower().endswith(DOC_EXTENSIONS):
+        return None
+    from src.parsers.feed_status import feed_rows_from_text
+    from src.sme.file_handlers import extract_text_from_file, FileHandlerError
+    try:
+        text = extract_text_from_file(filename, content)
+    except FileHandlerError:
+        return None
+    if not feed_rows_from_text(text, filename):
+        return None
+    return {"filename": PurePosixPath(filename.replace("\\", "/")).name, "content": text,
+            "artifact_type": "feed_table"}
 
 
 def gap_hints(artifact: dict, explicit: Optional[list[str]] = None) -> list[str]:

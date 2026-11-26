@@ -127,6 +127,15 @@ def apply_responses_to_graph(
                 ))
             continue
 
+        if gap.gap_type == "conflicting_feed_status":
+            # Deterministic, like conflicting_producers; stays open if the reply is unclear.
+            gap.resolved = _handle_conflicting_feed_status(gap, graph, sme_email, raw_answer)
+            if usage_callback:
+                usage_callback(make_usage_event(
+                    "sme_response_processing", "deterministic", "success", gap_id=gap.id,
+                ))
+            continue
+
         if gap.gap_type == "conflicting_producers":
             # Matched deterministically against the known claims — no LLM needed.
             # Stays open (and is asked again) if the reply names no single producer.
@@ -521,7 +530,7 @@ def _match_claim(conflict, text: str):
 
 
 _NEGATIVE = re.compile(
-    r"\b(deprecated|obsolete|stale|old|legacy|retired|decommissioned|unused|dead|"
+    r"\b(wrong|incorrect|outdated|out of date|inaccurate|deprecated|obsolete|stale|old|legacy|retired|decommissioned|unused|dead|"
     r"not (?:live|used|in use|running|active)|no longer|disabled|replaced|superseded)\b"
 )
 
@@ -564,6 +573,79 @@ def _handle_conflicting_producers(
         })
         kept.append(e)
     graph.edges = kept
+
+
+_TABLE_ALIASES = ("control table", "control-table", "config table", "ctl", "csv", "export", "spreadsheet")
+_DOC_ALIASES = ("runbook", "run book", "document", "doc", "spec", "specification", "word", "pdf")
+
+
+def _match_feed_claim(claims: list, text: str):
+    """
+    Map an SME reply to one status claim by the source it names: the filename or
+    stem, or a kind of source ("control table", "runbook"). Negation-aware per
+    clause ("the runbook is wrong" favours the other). Returns a claim, "all"
+    for 'both', or None when the reply names no single source.
+    """
+    t = (text or "").lower()
+    if re.search(r"\bboth\b|\ball of them\b", t) and not re.search(r"\bnot both\b", t):
+        return "all"
+
+    def mentioned(clause: str) -> list:
+        hits = []
+        for c in claims:
+            name = c.artifact.lower()
+            aliases = _TABLE_ALIASES if name.endswith(".csv") else _DOC_ALIASES
+            if name in clause or re.sub(r"\.\w+$", "", name) in clause or any(
+                re.search(rf"\b{re.escape(a)}\b", clause) for a in aliases
+            ):
+                hits.append(c)
+        return hits
+
+    positive, negative = [], []
+    for clause in re.split(r"[.;,\n]|\bbut\b|\band\b|\bwhile\b|\bwhereas\b", t):
+        hits = mentioned(clause)
+        if hits:
+            (negative if _NEGATIVE.search(clause) else positive).extend(hits)
+    neg = {id(c) for c in negative}
+    pos = [c for c in positive if id(c) not in neg]
+    if len(pos) == 1:
+        return pos[0]
+    if not pos and negative:
+        remaining = [c for c in claims if id(c) not in neg]
+        if len(remaining) == 1:
+            return remaining[0]
+    return None
+
+
+def _handle_conflicting_feed_status(gap: Gap, graph: LineageGraph, sme_email: str, raw_answer: str) -> bool:
+    """
+    SME says whether the feed is live. The reply either names the source it trusts
+    (filename, stem or kind such as "control table"; negation-aware, 'both' keeps both) or states the
+    status ('live', 'not live yet'). Returns True once the conflict is settled.
+    """
+    from src.parsers.feed_status import classify_status_strict
+
+    edge = next((e for e in graph.edges if e.id == gap.edge_id), None)
+    if edge is None:
+        return False
+    if edge.status_resolved:
+        return True
+    claims = {c.artifact: c for c in edge.status_claims}
+    choice = _match_feed_claim(list(claims.values()), raw_answer)
+    if choice == "all":
+        status = "both"
+    elif choice is not None:
+        status = choice.status
+    else:
+        status = classify_status_strict(raw_answer)
+    if status is None:
+        return False
+
+    edge.status_resolved, edge.status_resolved_by = status, sme_email
+    edge.audit_trail.append({
+        "action": "feed_status_resolved", "by": sme_email, "status": status, "note": raw_answer[:200],
+    })
+    return True
 
 
 _TABLE_NAME_RE = re.compile(r"\b[A-Za-z_]\w*\.[A-Za-z_]\w*\.[A-Za-z_]\w*\b")
