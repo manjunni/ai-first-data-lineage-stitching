@@ -232,6 +232,15 @@ for key, val in _DEFAULTS.items():
         st.session_state[key] = val
 
 
+def _bootstrap_run_from_url() -> None:
+    param_run = st.query_params.get("run")
+    if param_run and not st.session_state.run_id:
+        st.session_state.run_id = param_run
+        st.session_state["_run_needs_validation"] = True
+
+_bootstrap_run_from_url()
+
+
 # ---------------------------------------------------------------------------
 # API client (created fresh each run to pick up URL changes)
 # ---------------------------------------------------------------------------
@@ -442,6 +451,7 @@ def render_sidebar() -> None:
             if st.button("Clear active run", use_container_width=True):
                 st.session_state.run_id = None
                 st.session_state.last_run_result = None
+                st.query_params.pop("run", None)
                 st.rerun()
 
 
@@ -502,23 +512,21 @@ def page_dashboard() -> None:
     chosen_label = st.selectbox("Run", list(run_options.keys()), label_visibility="collapsed")
     chosen_id = run_options[chosen_label]
 
+    def _select_run(run_id: str, page: str) -> None:
+        st.session_state.run_id = run_id
+        st.query_params["run"] = run_id
+        st.session_state.page = page
+        st.rerun()
+
     action_cols = st.columns(4)
     if action_cols[0].button("🔍 Open", use_container_width=True, type="primary"):
-        st.session_state.run_id = chosen_id
-        st.session_state.page = "Lineage Graph"
-        st.rerun()
+        _select_run(chosen_id, "Lineage Graph")
     if action_cols[1].button("⚠️ View Gaps", use_container_width=True):
-        st.session_state.run_id = chosen_id
-        st.session_state.page = "Gaps & Questions"
-        st.rerun()
+        _select_run(chosen_id, "Gaps & Questions")
     if action_cols[2].button("📧 Respond", use_container_width=True):
-        st.session_state.run_id = chosen_id
-        st.session_state.page = "Submit Responses"
-        st.rerun()
+        _select_run(chosen_id, "Submit Responses")
     if action_cols[3].button("📤 Publish", use_container_width=True):
-        st.session_state.run_id = chosen_id
-        st.session_state.page = "Publish"
-        st.rerun()
+        _select_run(chosen_id, "Publish")
 
 
 # ---------------------------------------------------------------------------
@@ -573,6 +581,7 @@ def page_new_run() -> None:
         if result:
             run_id = result["run_id"]
             st.session_state.run_id = run_id
+            st.query_params["run"] = run_id
             st.session_state.last_run_result = result
             st.success(f"Run started: `{run_id}`")
         else:
@@ -1420,6 +1429,19 @@ def _require_run() -> str | None:
             st.session_state.page = "New Run"
             st.rerun()
         return None
+    if st.session_state.get("_run_needs_validation"):
+        st.session_state["_run_needs_validation"] = False
+        if _api_call(client().get_run, st.session_state.run_id) is None:
+            st.warning(
+                "The run referenced in this URL is no longer available "
+                "(the server may have restarted). Select a run from the Dashboard."
+            )
+            st.session_state.run_id = None
+            st.query_params.pop("run", None)
+            if st.button("📊 Go to Dashboard"):
+                st.session_state.page = "Dashboard"
+                st.rerun()
+            return None
     return st.session_state.run_id
 
 

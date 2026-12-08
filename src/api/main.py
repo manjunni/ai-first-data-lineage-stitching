@@ -63,6 +63,11 @@ app.add_middleware(
 # Swap MemorySaver for a CosmosDB checkpointer in production.
 _agent = None
 
+# In-memory run registry: run_id -> ISO created_at.
+# Populated at start_run so list_runs can iterate known IDs without a wildcard query.
+# Swap alongside MemorySaver for CosmosDB in production.
+_run_registry: dict[str, str] = {}
+
 
 def _get_agent():
     global _agent
@@ -173,6 +178,7 @@ async def start_run(
     Poll `GET /runs/{run_id}` to track progress.
     """
     run_id = str(uuid.uuid4())
+    _run_registry[run_id] = datetime.now(timezone.utc).isoformat()
     type_hints = [t.strip() for t in artifact_types.split(",")] if artifact_types else []
 
     artifacts = []
@@ -224,19 +230,22 @@ def list_runs(
     limit: int = Query(50, ge=1, le=200),
 ):
     """
-    List all runs known to the in-memory checkpointer.
+    List all runs created in this process lifetime.
     Use `status` to filter (e.g. `emails_sent`, `published`).
     """
     items = []
-    for state_snapshot in _get_agent().get_state_history({"configurable": {"thread_id": "*"}}):
-        values = state_snapshot.values
-        run_id = state_snapshot.config.get("configurable", {}).get("thread_id", "")
-        if not run_id or not values:
+    for run_id in reversed(list(_run_registry)):  # newest first
+        try:
+            state = _get_agent().get_state(_config(run_id))
+            values = state.values if state else {}
+        except Exception:
+            values = {}
+        if not values:
             continue
         if status and values.get("status") != status:
             continue
         graph = values.get("lineage_graph")
-        gaps = values.get("gaps", [])
+        gaps  = values.get("gaps", [])
         items.append(RunListItem(
             run_id=run_id,
             status=values.get("status", "unknown"),

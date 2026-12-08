@@ -88,6 +88,14 @@ def client(mock_agent):
     return TestClient(app), mock_agent
 
 
+@pytest.fixture(autouse=True)
+def reset_run_registry():
+    import src.api.main as api_module
+    api_module._run_registry.clear()
+    yield
+    api_module._run_registry.clear()
+
+
 # ---------------------------------------------------------------------------
 # Helper to build a minimal file upload
 # ---------------------------------------------------------------------------
@@ -870,3 +878,47 @@ def test_token_expiry_and_tampering():
         body, sig = t.split(".")
         assert auth.verify_token(body + "." + sig[:-2] + "xx", now=1_100) is None
         assert auth.verify_token(auth.issue_token("ghost", now=1_000), now=1_100) is None
+
+
+# ===========================================================================
+# List Runs — registry-based GET /runs
+# ===========================================================================
+
+class TestListRuns:
+
+    def test_empty_before_any_run(self, client):
+        c, _ = client
+        resp = c.get("/runs")
+        assert resp.status_code == 200
+        assert resp.json() == []
+
+    def test_get_state_history_never_called(self, client):
+        c, (agent_mock, run_id, state) = client
+        c.get("/runs")
+        agent_mock.get_state_history.assert_not_called()
+
+    def test_returns_run_after_start(self, client):
+        c, (agent_mock, run_id, state) = client
+        c.post("/runs", files=[_sql_file()])
+        resp = c.get("/runs")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert len(data) == 1
+        assert data[0]["run_id"] == agent_mock.get_state.call_args[0][0]["configurable"]["thread_id"]
+        assert "status" in data[0]
+        assert "node_count" in data[0]
+
+    def test_status_filter_excludes_non_matching(self, client):
+        c, _ = client
+        c.post("/runs", files=[_sql_file()])
+        resp = c.get("/runs?status=never_matches_this")
+        assert resp.status_code == 200
+        assert resp.json() == []
+
+    def test_status_filter_includes_matching(self, client):
+        c, (agent_mock, run_id, state) = client
+        c.post("/runs", files=[_sql_file()])
+        run_status = state.get("status", "unknown")
+        resp = c.get(f"/runs?status={run_status}")
+        assert resp.status_code == 200
+        assert len(resp.json()) == 1
