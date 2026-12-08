@@ -5,7 +5,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Query
+from fastapi import Depends, FastAPI, UploadFile, File, Form, Header, HTTPException, Query
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from langgraph.types import Command
@@ -24,15 +24,22 @@ from src.api.models import (
     PublishRequest, PublishResponse,
     HealthResponse,
 )
-from src.catalog.publisher import get_publisher
+from src.catalog.publisher import get_publisher, publishable_edges, unpublished_edges
 from src.scoring.confidence import score_graph, graph_confidence_summary
 from src.visualization.diagram_generator import (
     generate_mermaid, generate_graphviz_dot, generate_summary_html,
 )
 from src.sme.email_handler import parse_email_responses, parse_responses_from_text
 from src.sme.file_handlers import extract_text_from_file, FileHandlerError
+from src.sme.artifact_replies import (
+    ArtifactReplyError, build_artifact_responses, classify_upload, feed_table_artifact,
+    DOC_EXTENSIONS, MAX_ARTIFACT_BYTES,
+)
 from src.graph.models import ConfidenceLevel
-from src.auth import authenticate, role_can_publish, role_can_review, role_for_user
+from src.auth import (
+    ROLE_RANK, AuthenticatedUser, authenticate, issue_token, role_can_publish,
+    role_can_review, role_for_user, verify_token,
+)
 from config.settings import settings
 
 # ---------------------------------------------------------------------------
@@ -55,6 +62,11 @@ app.add_middleware(
 # LangGraph agent — lazy-initialised so tests can patch before first use.
 # Swap MemorySaver for a CosmosDB checkpointer in production.
 _agent = None
+
+# In-memory run registry: run_id -> ISO created_at.
+# Populated at start_run so list_runs can iterate known IDs without a wildcard query.
+# Swap alongside MemorySaver for CosmosDB in production.
+_run_registry: dict[str, str] = {}
 
 
 def _get_agent():
@@ -132,7 +144,16 @@ def login(payload: LoginRequest):
     user = authenticate(payload.username, payload.password)
     if not user:
         raise HTTPException(status_code=401, detail="Invalid username or password")
-    return LoginResponse(username=user.username, role=user.role)
+    return LoginResponse(username=user.username, role=user.role, token=issue_token(user.username))
+
+
+def current_user(authorization: Optional[str] = Header(default=None)) -> AuthenticatedUser:
+    """Resolve the caller from `Authorization: Bearer <token>` issued by /auth/login."""
+    scheme, _, token = (authorization or "").partition(" ")
+    user = verify_token(token) if scheme.lower() == "bearer" else None
+    if not user:
+        raise HTTPException(status_code=401, detail="Sign in required: missing or invalid token")
+    return user
 
 
 # ---------------------------------------------------------------------------
@@ -157,14 +178,26 @@ async def start_run(
     Poll `GET /runs/{run_id}` to track progress.
     """
     run_id = str(uuid.uuid4())
+    _run_registry[run_id] = datetime.now(timezone.utc).isoformat()
     type_hints = [t.strip() for t in artifact_types.split(",")] if artifact_types else []
 
     artifacts = []
     for i, upload in enumerate(files):
         content = await upload.read()
+        if upload.filename.lower().endswith(DOC_EXTENSIONS):
+            # Text documents: convert to text up front (never executed); cap the size
+            # because the LLM reads them.
+            if len(content) > MAX_ARTIFACT_BYTES:
+                raise HTTPException(status_code=413, detail=f"'{upload.filename}' is larger than {MAX_ARTIFACT_BYTES} bytes")
+            try:
+                text = extract_text_from_file(upload.filename, content)
+            except FileHandlerError as exc:
+                raise HTTPException(status_code=422, detail=f"Cannot read '{upload.filename}': {exc}")
+        else:
+            text = content.decode("utf-8", errors="replace")
         artifacts.append({
             "filename":      upload.filename,
-            "content":       content.decode("utf-8", errors="replace"),
+            "content":       text,
             "artifact_type": type_hints[i] if i < len(type_hints) else None,
         })
 
@@ -197,19 +230,22 @@ def list_runs(
     limit: int = Query(50, ge=1, le=200),
 ):
     """
-    List all runs known to the in-memory checkpointer.
+    List all runs created in this process lifetime.
     Use `status` to filter (e.g. `emails_sent`, `published`).
     """
     items = []
-    for state_snapshot in _get_agent().get_state_history({"configurable": {"thread_id": "*"}}):
-        values = state_snapshot.values
-        run_id = state_snapshot.config.get("configurable", {}).get("thread_id", "")
-        if not run_id or not values:
+    for run_id in reversed(list(_run_registry)):  # newest first
+        try:
+            state = _get_agent().get_state(_config(run_id))
+            values = state.values if state else {}
+        except Exception:
+            values = {}
+        if not values:
             continue
         if status and values.get("status") != status:
             continue
         graph = values.get("lineage_graph")
-        gaps = values.get("gaps", [])
+        gaps  = values.get("gaps", [])
         items.append(RunListItem(
             run_id=run_id,
             status=values.get("status", "unknown"),
@@ -249,7 +285,8 @@ def get_lineage(run_id: str):
     ]
     edges = [
         EdgeResponse(
-            id=e.id, source_id=e.source_id, target_id=e.target_id,
+            id=e.id, source_id=e.source_id, target_id=e.target_id, kind=e.kind,
+            opaque_calls=[c for c in e.opaque_calls if c not in e.opaque_resolved],
             transformation=e.transformation, system_boundary=e.system_boundary,
             confidence=e.confidence, confidence_level=e.confidence_level.value,
             evidence=e.evidence, sme_approved_by=e.sme_approved_by,
@@ -269,6 +306,7 @@ def get_lineage(run_id: str):
             reviewed_by=e.reviewed_by,
             reviewed_at=e.reviewed_at,
             review_reason=e.review_reason,
+            stewardship_flag=e.stewardship_flag,
         )
         for e in graph.edges
     ]
@@ -283,7 +321,12 @@ def get_lineage(run_id: str):
     response_model=LineageReviewResponse,
     tags=["lineage"],
 )
-def review_lineage_edge(run_id: str, edge_id: str, payload: LineageReviewRequest):
+def review_lineage_edge(
+    run_id: str,
+    edge_id: str,
+    payload: LineageReviewRequest,
+    user: AuthenticatedUser = Depends(current_user),
+):
     """Persist an owner approval or rejection for one lineage edge."""
     values = _require_state(run_id)
     graph = values.get("lineage_graph")
@@ -292,33 +335,49 @@ def review_lineage_edge(run_id: str, edge_id: str, payload: LineageReviewRequest
     edge = next((item for item in graph.edges if item.id == edge_id), None)
     if not edge:
         raise HTTPException(status_code=404, detail=f"Lineage edge '{edge_id}' not found")
-    authenticated_role = role_for_user(payload.reviewer)
-    if authenticated_role != payload.role:
+    if (payload.reviewer and payload.reviewer != user.username) or (
+        payload.role and payload.role != user.role
+    ):
         raise HTTPException(status_code=403, detail="Reviewer identity and role do not match")
     if role_for_user(edge.reviewed_by) == "Data Owner":
         raise HTTPException(
             status_code=403,
             detail="This lineage decision is read-only after Data Owner approval",
         )
-    if not role_can_review(payload.role, role_for_user(edge.reviewed_by)):
+    if not role_can_review(user.role, role_for_user(edge.reviewed_by)):
         raise HTTPException(
             status_code=403,
             detail="A lower-ranked role cannot override the existing lineage decision",
         )
 
     decision = payload.decision.strip().lower()
-    if decision not in {"approve", "reject"}:
-        raise HTTPException(status_code=422, detail="Decision must be 'approve' or 'reject'")
+    if decision not in {"approve", "reject", "flag_stewardship"}:
+        raise HTTPException(
+            status_code=422,
+            detail="Decision must be 'approve', 'reject' or 'flag_stewardship'",
+        )
+    if decision == "flag_stewardship" and ROLE_RANK.get(user.role, 0) < ROLE_RANK["Domain Steward"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Only a Data Steward or Data Owner can set 'stewardship required'",
+        )
     if decision == "reject" and (not payload.reason or not payload.reason.strip()):
         raise HTTPException(status_code=422, detail="A rejection reason is required")
 
     reviewed_at = datetime.now(timezone.utc).isoformat()
-    edge.review_status = "approved" if decision == "approve" else "rejected"
-    edge.reviewed_by = payload.reviewer
+    if decision == "flag_stewardship":
+        # A flag is a steward decision, not an approval: the edge stays pending
+        # until the Data Owner decides, and the flag survives that decision.
+        edge.stewardship_flag = True
+        edge.review_status = "pending"
+    else:
+        edge.review_status = "approved" if decision == "approve" else "rejected"
+    edge.reviewed_by = user.username
     edge.reviewed_at = reviewed_at
     edge.review_reason = payload.reason
-    if decision == "approve":
-        edge.sme_approved_by = payload.reviewer
+    if decision == "approve" and user.role == "Data Owner":
+        # Only the Data Owner's approval is final, so only it locks the score.
+        edge.sme_approved_by = user.username
         edge.confidence = 0.95
         edge.confidence_level = ConfidenceLevel.CONFIRMED
 
@@ -326,7 +385,8 @@ def review_lineage_edge(run_id: str, edge_id: str, payload: LineageReviewRequest
         "step": "lineage_review",
         "edge_id": edge_id,
         "decision": decision,
-        "reviewer": payload.reviewer,
+        "reviewer": user.username,
+        "role": user.role,
         "reason": payload.reason,
         "ts": reviewed_at,
     }
@@ -341,6 +401,7 @@ def review_lineage_edge(run_id: str, edge_id: str, payload: LineageReviewRequest
         reviewed_by=edge.reviewed_by,
         reviewed_at=reviewed_at,
         review_reason=edge.review_reason,
+        stewardship_flag=edge.stewardship_flag,
         confidence=edge.confidence,
         confidence_level=edge.confidence_level.value,
     )
@@ -441,9 +502,10 @@ async def submit_sme_responses(run_id: str, payload: SmeResponsePayload):
 @app.post("/runs/{run_id}/responses/files", response_model=RunSummary, tags=["sme"])
 async def submit_sme_responses_files(
     run_id: str,
-    files: Optional[list[UploadFile]] = File(None, description="Gap-fixing response files (.txt, .docx, .xlsx, .pdf, .json)"),
+    files: Optional[list[UploadFile]] = File(None, description="Reply files: text answers (.txt, .docx, .xlsx, .pdf, .json) or lineage artifacts (.sql, .py, .ipynb, ADF/PBI .json)"),
     text: Optional[str] = Form(None, description="Direct text input (alternative to files)"),
     sme_email: Optional[str] = Form(None, description="SME email address"),
+    gap_ids: Optional[str] = Form(None, description="Optional comma-separated gap ids the uploaded artifact(s) answer"),
 ):
     """
     Submit SME gap-fixing responses via file upload or direct text.
@@ -454,6 +516,13 @@ async def submit_sme_responses_files(
     - .xlsx — Excel spreadsheets (rows with gap IDs and answers)
     - .pdf — PDF documents (text extracted)
     - .json — Structured JSON data
+    - .sql / .py / .ipynb — a script or notebook that supplies the missing lineage
+    - ADF / Power BI / UC `.json` — pipeline, dataset or model definitions
+
+    Scripts and definitions are *artifacts*: they are parsed (never executed) with
+    the normal deterministic-first parsers, merged into the graph, and gaps are
+    re-detected — a gap closes when the new lineage covers it. `gap_ids` (or a
+    `# REF: <gap-id>` header line in the script) is optional and used for audit only.
     
     Can combine files and direct text input. All responses are merged and processed together.
     
@@ -469,6 +538,16 @@ async def submit_sme_responses_files(
         for file in files:
             try:
                 file_bytes = await file.read()
+                kind, artifact = classify_upload(file.filename, file_bytes)
+                if kind == "artifact":
+                    explicit = [g for g in (gap_ids or "").split(",") if g.strip()]
+                    all_responses.extend(build_artifact_responses(
+                        artifact, sme_email, run_id, explicit_gap_ids=explicit,
+                    ))
+                    continue
+                extra = feed_table_artifact(file.filename, file_bytes)
+                if extra:
+                    all_responses.extend(build_artifact_responses(extra, sme_email, run_id))
                 file_text = extract_text_from_file(file.filename, file_bytes)
                 file_responses = parse_responses_from_text(
                     file_text,
@@ -476,7 +555,7 @@ async def submit_sme_responses_files(
                     run_id=run_id
                 )
                 all_responses.extend(file_responses)
-            except FileHandlerError as e:
+            except (FileHandlerError, ArtifactReplyError) as e:
                 raise HTTPException(
                     status_code=400,
                     detail=f"Failed to process file '{file.filename}': {str(e)}"
@@ -500,7 +579,7 @@ async def submit_sme_responses_files(
     if not all_responses:
         raise HTTPException(
             status_code=400,
-            detail="No gap responses found in files or text. Provide files with [REF:gap-id]: answer patterns or direct text input."
+            detail="No gap responses found in files or text. Provide files with [REF:gap-id]: answer patterns, a lineage artifact (.sql/.py/.ipynb/ADF or PBI .json), or direct text input."
         )
 
     # Resume agent with all responses
@@ -616,6 +695,16 @@ def get_audit(run_id: str):
     return {"run_id": run_id, "audit_trail": values.get("audit_trail", [])}
 
 
+@app.get("/runs/{run_id}/governance", tags=["runs"])
+def get_governance(run_id: str):
+    """Evidence of the trust controls applied to this run (AI vs human, publish gate)."""
+    from src.governance import build_governance_summary
+    values = _require_state(run_id)
+    return build_governance_summary(
+        run_id, values.get("lineage_graph"), values.get("audit_trail", []), values.get("gaps", []),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Catalog publishing
 # ---------------------------------------------------------------------------
@@ -639,11 +728,15 @@ def publish_preview(
     publisher = DryRunPublisher(target_catalog=catalog)
     result = publisher.publish(graph, run_id)
 
-    return _publish_result_to_response(run_id, result)
+    return _publish_result_to_response(run_id, result, graph)
 
 
 @app.post("/runs/{run_id}/publish", response_model=PublishResponse, tags=["catalog"])
-async def publish_run(run_id: str, body: PublishRequest = PublishRequest()):
+async def publish_run(
+    run_id: str,
+    body: PublishRequest = PublishRequest(),
+    user: AuthenticatedUser = Depends(current_user),
+):
     """
     Publish the finalised lineage graph to the target catalog.
 
@@ -652,6 +745,8 @@ async def publish_run(run_id: str, body: PublishRequest = PublishRequest()):
 
     Returns the publish result including any errors and catalog URLs.
     """
+    if not role_can_publish(user.role):
+        raise HTTPException(status_code=403, detail="Only a Data Owner can publish lineage")
     values = _require_state(run_id)
     _require_status(
         values, "finalized", "visuals_ready", "published", "publish_failed",
@@ -661,23 +756,21 @@ async def publish_run(run_id: str, body: PublishRequest = PublishRequest()):
     graph = values.get("lineage_graph")
     if not graph:
         raise HTTPException(status_code=404, detail="No lineage graph to publish")
-    if not graph.edges or any(
-        edge.review_status != "approved"
-        or not role_can_publish(role_for_user(edge.reviewed_by))
-        for edge in graph.edges
-    ):
+    # Only Data Owner-approved edges are published; the rest are skipped and
+    # reported in `edges_not_published`.
+    if not publishable_edges(graph):
         raise HTTPException(
             status_code=403,
-            detail="All lineage edges must be approved by a Data Owner before publishing",
+            detail="No lineage edge has been approved by a Data Owner yet; nothing to publish",
         )
 
     publisher = get_publisher(body.catalog)
     result = await asyncio.to_thread(publisher.publish, graph, run_id)
 
-    return _publish_result_to_response(run_id, result)
+    return _publish_result_to_response(run_id, result, graph)
 
 
-def _publish_result_to_response(run_id: str, result) -> PublishResponse:
+def _publish_result_to_response(run_id: str, result, graph=None) -> PublishResponse:
     # Return the full payload so the UI can display a meaningful preview.
     payload_summary = result.payload or None
     return PublishResponse(
@@ -690,4 +783,5 @@ def _publish_result_to_response(run_id: str, result) -> PublishResponse:
         errors=result.errors,
         catalog_urls=result.catalog_urls,
         payload_summary=payload_summary,
+        edges_not_published=unpublished_edges(graph) if graph is not None else [],
     )

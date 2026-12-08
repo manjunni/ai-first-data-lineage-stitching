@@ -6,7 +6,6 @@ from dataclasses import dataclass, field
 
 import nbformat
 
-from langchain_openai import AzureChatOpenAI
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from src.parsers.base_parser import BaseParser
@@ -16,11 +15,14 @@ from src.parsers.sql_parser import (
     _infer_system,
     _normalise_llm_node,
 )
+from src.graph.paths import is_adls_url, adls_display_name, strip_partition_segments
+from src.parsers.pyspark_ast import evaluate_python, notebook_path_from_header
 from src.graph.models import (
     ColumnMapping, LineageFragment, LineageNode, LineageEdge,
     SystemType, ConfidenceLevel,
 )
-from config.settings import settings
+from src.llm_client import create_chat_model
+from src.llm_usage import make_usage_event
 
 # ---------------------------------------------------------------------------
 # Regex patterns
@@ -160,7 +162,9 @@ class NotebookParser(BaseParser):
                     return fragment
             except Exception:
                 pass
-            return _parse_with_llm_nb(content, filename)
+            llm_frag = _parse_with_llm_nb(content, filename)
+            llm_frag.raw_metadata["notebook_path"] = notebook_path_from_header(content)
+            return llm_frag
 
         try:
             fragment = _parse_with_nbformat(content, filename)
@@ -403,6 +407,8 @@ def _extract_spark_sql(line: str) -> list[str]:
 
 
 def _path_to_info(path: str) -> dict:
+    if is_adls_url(path):
+        return {"name": adls_display_name(path), "full_path": path, "system": SystemType.ADLS}
     parts = path.split(".")
     name = parts[-1]
     catalog = parts[0] if len(parts) >= 3 else None
@@ -471,11 +477,123 @@ def _join_logical_lines(source: str) -> list[str]:
 # Plain Python file parser (non-.ipynb Databricks scripts)
 # ---------------------------------------------------------------------------
 
-def _parse_python_file(content: str, filename: str) -> LineageFragment:
+def _parse_python_file(content: str, filename: str, helpers: dict | None = None) -> LineageFragment:
     """
-    Parse a .py Databricks script using the same regex/tracker logic as
-    _parse_with_nbformat but treating the entire file as one code block.
+    Parse a .py Databricks script. The AST dataflow evaluator runs first (it
+    resolves f-strings, widgets, helper functions and multi-parent joins); the
+    regex tracker is the fallback and also contributes column mappings.
     """
+    regex_frag = _parse_python_file_regex(content, filename)
+    try:
+        fragment = _parse_python_file_ast(content, filename, helpers)
+    except SyntaxError:
+        fragment = None
+    nb_path = notebook_path_from_header(content)
+
+    if fragment is None or not fragment.edges:
+        regex_frag.raw_metadata["notebook_path"] = nb_path
+        return regex_frag
+
+    # Carry column mappings found by the regex tracker onto matching AST edges.
+    regex_ids = {n.id: n.full_path for n in regex_frag.nodes}
+    regex_maps = {
+        (regex_ids.get(e.source_id), regex_ids.get(e.target_id)): e.column_mappings
+        for e in regex_frag.edges if e.column_mappings
+    }
+    ast_ids = {n.id: n.full_path for n in fragment.nodes}
+    for e in fragment.edges:
+        maps = regex_maps.get((ast_ids[e.source_id], ast_ids[e.target_id]))
+        if maps and not e.column_mappings:
+            e.column_mappings = maps
+    fragment.raw_metadata["notebook_path"] = nb_path
+    return fragment
+
+
+AMBIGUOUS_SOURCE = "ambiguous source"
+UNVERIFIED_ORIGIN = "unverified origin"
+
+
+def _column_mappings(df, src: str, filename: str) -> list[ColumnMapping]:
+    """Column-level lineage from ``src`` into the written DataFrame.
+
+    Exact origins score high; a column that could come from any of several
+    unselected sources is "ambiguous" and one produced downstream of an unseen
+    helper is "unverified" — the stitcher confirms or drops both against the
+    Unity Catalog schema of the source table.
+    """
+    out: list[ColumnMapping] = []
+    for target_col, cd in df.cols.items():
+        for o in cd.origins:
+            if o.src != src:
+                continue
+            if not o.verified:
+                conf, note = 0.40, UNVERIFIED_ORIGIN + ": an unexplained helper may produce this column"
+            elif not o.exact:
+                conf, note = 0.75, AMBIGUOUS_SOURCE + ": column read from one of several unselected tables"
+            else:
+                conf, note = 0.90, ""
+            out.append(ColumnMapping(
+                source_column=o.col,
+                target_column=target_col,
+                transformation=cd.expr,
+                confidence=conf,
+                confidence_level=ConfidenceLevel.HIGH if conf >= 0.85 else (
+                    ConfidenceLevel.MEDIUM if conf >= 0.60 else ConfidenceLevel.LOW),
+                evidence=f"parsed from {filename} via python ast" + (f" ({note})" if note else ""),
+            ))
+    return out
+
+
+def _parse_python_file_ast(content: str, filename: str, helpers: dict | None = None) -> LineageFragment:
+    fragment = LineageFragment(artifact_name=filename, artifact_type="notebook")
+    node_registry: dict[str, LineageNode] = {}
+    result = evaluate_python(content, helpers)
+
+    for sql_text in result.sql_texts:
+        _absorb_sql(sql_text, filename, fragment, node_registry)
+
+    for w in result.writes:
+        tgt_path = _normalise_dynamic_path(w.target.text)
+        tgt_node = _get_or_create_node(_path_to_info(tgt_path), node_registry, fragment)
+        ops = [op for op in w.df.ops]
+        transform = _summarise_ops(ops) if ops else "spark transformation"
+        if w.df.opaque:
+            transform += "; opaque: " + ", ".join(dict.fromkeys(o.rsplit(".", 1)[-1] for o in w.df.opaque))
+        for src in w.df.sources:
+            src_path = _normalise_dynamic_path(src)
+            if src_path == tgt_path:
+                continue
+            src_node = _get_or_create_node(_path_to_info(src_path), node_registry, fragment)
+            dynamic = w.df.soft or w.target.soft or w.target.templated or "{" in src_path
+            evidence = f"parsed from {filename} via python ast"
+            if dynamic:
+                evidence += " (dynamic name: resolved from f-string/widget default)"
+            fragment.edges.append(LineageEdge(
+                source_id=src_node.id,
+                target_id=tgt_node.id,
+                column_mappings=_column_mappings(w.df, src, filename),
+                transformation=transform,
+                opaque_calls=list(dict.fromkeys(w.df.opaque)),
+                confidence=0.70 if dynamic else 0.90,
+                confidence_level=ConfidenceLevel.MEDIUM if dynamic else ConfidenceLevel.HIGH,
+                evidence=evidence,
+            ))
+    return fragment
+
+
+def _normalise_dynamic_path(path: str) -> str:
+    """
+    For storage paths, drop trailing segments that are pure placeholders
+    (date partitions like ``/{year}/{month}/{day}``) so the node identifies the
+    dataset folder rather than a single run's partition.
+    """
+    if not path.startswith(("abfss://", "wasbs://", "abfs://", "adls://", "dbfs:/", "/mnt/")):
+        return path
+    return strip_partition_segments(path)
+
+
+def _parse_python_file_regex(content: str, filename: str) -> LineageFragment:
+    """Regex/tracker parse of a .py script, treating the file as one code block."""
     fragment = LineageFragment(artifact_name=filename, artifact_type="notebook")
     node_registry: dict[str, LineageNode] = {}
     tracker = DataFlowTracker()
@@ -521,6 +639,8 @@ If you find nothing, return {"relationships": []}."""
 def _parse_with_llm_nb(content: str, filename: str) -> LineageFragment:
     fragment = LineageFragment(artifact_name=filename, artifact_type="notebook")
     node_registry: dict[str, LineageNode] = {}
+    response = None
+    llm_called = False
 
     # Extract raw notebook text for the LLM (concatenate code cells only)
     try:
@@ -532,19 +652,22 @@ def _parse_with_llm_nb(content: str, filename: str) -> LineageFragment:
         code_text = content
 
     try:
-        llm = AzureChatOpenAI(
-            azure_endpoint=settings.azure_openai_endpoint,
-            api_key=settings.azure_openai_api_key,
-            azure_deployment=settings.azure_openai_deployment,
-            api_version="2024-08-01-preview",
-        )
+        llm = create_chat_model()
+        llm_called = True
         response = llm.invoke([
             SystemMessage(content=_NB_FALLBACK_PROMPT),
             HumanMessage(content=f"Notebook: {filename}\n\n{code_text}"),
         ])
         data = json.loads(response.content)
     except Exception:
+        fragment.raw_metadata["usage_event"] = make_usage_event(
+            "parse", "llm", "failed", response=response, llm_called=llm_called,
+            artifact=filename,
+        )
         return fragment
+    fragment.raw_metadata["usage_event"] = make_usage_event(
+        "parse", "llm", "success", response=response, llm_called=True, artifact=filename,
+    )
 
     for rel in data.get("relationships", []):
         src_info = _normalise_llm_node(rel.get("source", {}))

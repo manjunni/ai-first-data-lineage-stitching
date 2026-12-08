@@ -9,7 +9,7 @@ import streamlit.components.v1 as stc
 
 PAGE_DESCRIPTIONS = {
     "Dashboard": "Review recent lineage runs, monitor processing status, and quickly open an existing run for further investigation.",
-    "New Run": "Upload SQL, notebook, DLT, or ADF artifacts to start extracting and stitching cross-system data lineage.",
+    "New Run": "Upload SQL, notebook, DLT, ADF artifacts, ETL control tables, or text documents (runbooks, specs) to start extracting and stitching cross-system data lineage.",
     "Lineage Graph": "Explore lineage, confidence evidence, and approval status; review edges and obtain Data Owner approvals before publishing.",
     "Gaps & Questions": "Review unresolved lineage gaps and inspect the questions generated for subject matter experts to answer.",
     "Submit Responses": "Provide SME answers for open lineage questions so uncertain connections can be resolved and the graph improved.",
@@ -45,6 +45,9 @@ _GAP_TYPE_ICON = {
     "unresolved_dataset_ref": "📎",
     "low_confidence_edge":    "⚠️",
     "contradictory_paths":    "⚡",
+    "conflicting_producers":  "⚔️",
+    "conflicting_feed_status": "⚡",
+    "stewardship_required":   "🧑‍⚖️",
     "isolated_subgraph":      "🏝️",
 }
 
@@ -182,6 +185,7 @@ def render_system_legend() -> None:
             f'padding:4px;border-radius:4px;font-size:12px">{system.upper()}</div>',
             unsafe_allow_html=True,
         )
+    st.caption("┄┄ grey dashed line without arrowhead = Power BI table relationship (a link, not data flow)")
 
 
 # ---------------------------------------------------------------------------

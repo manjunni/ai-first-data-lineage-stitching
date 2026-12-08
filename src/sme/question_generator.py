@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import concurrent.futures
-from typing import Optional
+from typing import Callable, Optional
 
-from langchain_openai import AzureChatOpenAI
+from langchain_openai import ChatOpenAI
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from src.graph.models import Gap, LineageGraph, LineageEdge
+from src.graph.paths import adls_display_name
+from src.graph.stewardship import stewardship_required
 from config.settings import settings
+from src.llm_client import create_chat_model
+from src.llm_usage import make_usage_event
 
 # ---------------------------------------------------------------------------
 # Gap-type templates
@@ -48,6 +52,29 @@ _TEMPLATES: dict[str, str] = {
         "What system provides the raw data for this group? "
         "Please describe the original source (system type and path or table name)."
     ),
+    "stewardship_required": (
+        "No pipeline or code in the uploaded artifacts produces '{node_name}' ({location}), "
+        "and no producer has been declared for it. {steward}"
+        "Who delivers this data, and how (source system, team, manual upload)? "
+        "Your answer will be recorded as the attested producer in the data catalog."
+    ),
+    "conflicting_producers": (
+        "'{node_name}' is written by more than one piece of code: {claims}. "
+        "{evidence}"
+        "Which one is live in production? Please reply with the notebook/file name "
+        "(or 'both' if they legitimately write different parts of the table)."
+    ),
+    "conflicting_feed_status": (
+        "Our sources disagree about the feed '{source_name}' → '{target_name}': {claims}. "
+        "Is this feed live in production? Please reply 'live' or 'inactive' (or name the "
+        "document you trust, or 'both' if they describe different things)."
+    ),
+    "opaque_transformation": (
+        "The code that builds '{node_name}' calls helper functions we cannot see: {helpers}. "
+        "What tables or files do they read, and what do they do to the data (joins, filters, "
+        "new columns)? You can reply with the helper module itself (.py upload) or list the "
+        "inputs, e.g. 'strip_vat reads catalog.ref.vat_rate; to_eur reads catalog.ref.fx_rate_daily'."
+    ),
     "contradictory_paths": (
         "There are conflicting records about how data flows from "
         "'{source_name}' to '{target_name}'. "
@@ -69,6 +96,7 @@ def generate_questions(
     gaps: list[Gap],
     graph: LineageGraph,
     enrich_with_llm: bool = True,
+    usage_callback: Optional[Callable[[dict], None]] = None,
 ) -> list[dict]:
     """
     Build one question dict per open gap.
@@ -100,10 +128,25 @@ def generate_questions(
         })
 
     if not enrich_with_llm:
+        if usage_callback:
+            for draft in drafts:
+                usage_callback(make_usage_event(
+                    "question_generation", "deterministic", "success",
+                    gap_id=draft["gap_id"],
+                ))
         return drafts
 
     # Enrich all drafts in parallel
-    llm = _get_llm()
+    try:
+        llm = _get_llm()
+    except Exception as exc:
+        if usage_callback:
+            for draft in drafts:
+                usage_callback(make_usage_event(
+                    "question_generation", "deterministic", "fallback",
+                    gap_id=draft["gap_id"], error_type=type(exc).__name__,
+                ))
+        return drafts
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         futures = {
             pool.submit(_llm_enrich, llm, d["question"], d["context_summary"]): i
@@ -111,9 +154,19 @@ def generate_questions(
         }
         for future, idx in futures.items():
             try:
-                enriched = future.result(timeout=30)
+                enriched, response = future.result(timeout=30)
                 drafts[idx]["question"] = enriched
-            except Exception:
+                if usage_callback:
+                    usage_callback(make_usage_event(
+                        "question_generation", "llm", "success", response=response,
+                        llm_called=True, gap_id=drafts[idx]["gap_id"],
+                    ))
+            except Exception as exc:
+                if usage_callback:
+                    usage_callback(make_usage_event(
+                        "question_generation", "llm", "fallback", llm_called=True,
+                        gap_id=drafts[idx]["gap_id"], error_type=type(exc).__name__,
+                    ))
                 pass  # keep template question as fallback
 
     return drafts
@@ -166,6 +219,62 @@ def _fill_template(gap: Gap, graph: LineageGraph) -> tuple[str, str]:
             names = _extract_names_from_description(gap.description)
             return tpl.format(node_names=names), context
 
+        elif gap.gap_type == "stewardship_required":
+            node = graph.nodes.get(gap.node_id or "")
+            if node:
+                info = stewardship_required(graph).get(node.id, {})
+                steward = (
+                    f"Our records suggest {info['suggested_steward']} is responsible "
+                    f"(from {info['steward_evidence']}). "
+                ) if info.get("suggested_steward") else ""
+                return tpl.format(
+                    node_name=node.name,
+                    location=adls_display_name(node.full_path),
+                    steward=steward,
+                ), context
+
+        elif gap.gap_type == "conflicting_producers":
+            node = graph.nodes.get(gap.node_id or "")
+            conflict = next((c for c in graph.producer_conflicts if c.target_id == gap.node_id), None)
+            if node and conflict:
+                claims = ", ".join(
+                    f"{c.artifact} ({c.notebook_path})" if c.notebook_path else c.artifact
+                    for c in conflict.claims
+                )
+                ev = []
+                for c in conflict.claims:
+                    if c.orchestrated_by:
+                        ev.append(f"ADF schedules {c.artifact}")
+                    if c.matches_catalog_last_write:
+                        ev.append(f"Unity Catalog shows {c.artifact} wrote the table last")
+                evidence = (". ".join(ev) + ". ") if ev else ""
+                return tpl.format(node_name=node.full_path, claims=claims, evidence=evidence), context
+
+        elif gap.gap_type == "conflicting_feed_status":
+            edge = _find_edge(gap.edge_id, graph)
+            if edge:
+                src, tgt = graph.nodes.get(edge.source_id), graph.nodes.get(edge.target_id)
+                claims = "; ".join(
+                    f"{c.artifact} says {c.status}" + (f" ({c.detail})" if c.detail else "")
+                    for c in edge.status_claims
+                )
+                return tpl.format(
+                    source_name=src.name if src else "unknown",
+                    target_name=tgt.name if tgt else "unknown",
+                    claims=claims,
+                ), context
+
+        elif gap.gap_type == "opaque_transformation":
+            node = graph.nodes.get(gap.node_id or "")
+            if node:
+                calls: list[str] = []
+                for e in graph.data_flow_edges():
+                    if e.target_id == node.id:
+                        calls += [c for c in graph.unresolved_opaque(e) if c not in calls]
+                helpers = ", ".join(f"{c.rsplit('.', 1)[-1]} (from {c.rsplit('.', 1)[0]})"
+                                    if "." in c else c for c in calls) or "unknown helpers"
+                return tpl.format(node_name=node.name, helpers=helpers), context
+
         elif gap.gap_type == "contradictory_paths":
             edge = _find_edge(gap.edge_id, graph)
             if edge:
@@ -198,22 +307,16 @@ def _resolve_sme_email(gap: Gap, graph: LineageGraph) -> Optional[str]:
 # LLM enrichment
 # ---------------------------------------------------------------------------
 
-def _llm_enrich(llm: AzureChatOpenAI, draft: str, context: str) -> str:
+def _llm_enrich(llm: ChatOpenAI, draft: str, context: str) -> tuple[str, object]:
     response = llm.invoke([
         SystemMessage(content=_LLM_SYSTEM_PROMPT),
         HumanMessage(content=f"Context:\n{context}\n\nDraft question:\n{draft}"),
     ])
-    return response.content.strip()
+    return response.content.strip(), response
 
 
-def _get_llm() -> AzureChatOpenAI:
-    return AzureChatOpenAI(
-        azure_endpoint=settings.azure_openai_endpoint,
-        api_key=settings.azure_openai_api_key,
-        azure_deployment=settings.azure_openai_deployment,
-        api_version="2024-08-01-preview",
-        temperature=0.2,
-    )
+def _get_llm() -> ChatOpenAI:
+    return create_chat_model(temperature=0.2)
 
 
 # ---------------------------------------------------------------------------

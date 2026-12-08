@@ -23,7 +23,8 @@ from src.ui.components import (
 )
 from src.sme.email_handler import parse_responses_from_text
 from src.sme.file_handlers import FileHandlerError, extract_text_from_file
-from src.auth import role_can_publish, role_for_user
+from src.sme.artifact_replies import ArtifactReplyError, build_artifact_responses, classify_upload
+from src.auth import ROLE_RANK, role_can_publish, role_for_user
 
 # ---------------------------------------------------------------------------
 # Page config
@@ -224,10 +225,20 @@ _DEFAULTS = {
     "last_run_result": None,
     "authenticated_user": None,
     "authenticated_role": None,
+    "auth_token": None,
 }
 for key, val in _DEFAULTS.items():
     if key not in st.session_state:
         st.session_state[key] = val
+
+
+def _bootstrap_run_from_url() -> None:
+    param_run = st.query_params.get("run")
+    if param_run and not st.session_state.run_id:
+        st.session_state.run_id = param_run
+        st.session_state["_run_needs_validation"] = True
+
+_bootstrap_run_from_url()
 
 
 # ---------------------------------------------------------------------------
@@ -235,7 +246,7 @@ for key, val in _DEFAULTS.items():
 # ---------------------------------------------------------------------------
 
 def client() -> LineageApiClient:
-    return LineageApiClient(st.session_state.api_url)
+    return LineageApiClient(st.session_state.api_url, token=st.session_state.auth_token)
 
 
 st.markdown("""
@@ -341,6 +352,7 @@ def render_login() -> None:
             if result:
                 st.session_state.authenticated_user = result["username"]
                 st.session_state.authenticated_role = result["role"]
+                st.session_state.auth_token = result.get("token")
                 st.rerun()
         except ApiError:
             st.error("Invalid username or password.")
@@ -388,6 +400,7 @@ def render_sidebar() -> None:
         if st.button("Sign out", use_container_width=True):
             st.session_state.authenticated_user = None
             st.session_state.authenticated_role = None
+            st.session_state.auth_token = None
             st.rerun()
 
         # API connection
@@ -438,6 +451,7 @@ def render_sidebar() -> None:
             if st.button("Clear active run", use_container_width=True):
                 st.session_state.run_id = None
                 st.session_state.last_run_result = None
+                st.query_params.pop("run", None)
                 st.rerun()
 
 
@@ -498,23 +512,21 @@ def page_dashboard() -> None:
     chosen_label = st.selectbox("Run", list(run_options.keys()), label_visibility="collapsed")
     chosen_id = run_options[chosen_label]
 
+    def _select_run(run_id: str, page: str) -> None:
+        st.session_state.run_id = run_id
+        st.query_params["run"] = run_id
+        st.session_state.page = page
+        st.rerun()
+
     action_cols = st.columns(4)
     if action_cols[0].button("🔍 Open", use_container_width=True, type="primary"):
-        st.session_state.run_id = chosen_id
-        st.session_state.page = "Lineage Graph"
-        st.rerun()
+        _select_run(chosen_id, "Lineage Graph")
     if action_cols[1].button("⚠️ View Gaps", use_container_width=True):
-        st.session_state.run_id = chosen_id
-        st.session_state.page = "Gaps & Questions"
-        st.rerun()
+        _select_run(chosen_id, "Gaps & Questions")
     if action_cols[2].button("📧 Respond", use_container_width=True):
-        st.session_state.run_id = chosen_id
-        st.session_state.page = "Submit Responses"
-        st.rerun()
+        _select_run(chosen_id, "Submit Responses")
     if action_cols[3].button("📤 Publish", use_container_width=True):
-        st.session_state.run_id = chosen_id
-        st.session_state.page = "Publish"
-        st.rerun()
+        _select_run(chosen_id, "Publish")
 
 
 # ---------------------------------------------------------------------------
@@ -527,9 +539,10 @@ def page_new_run() -> None:
     with st.form("new_run_form"):
         st.subheader("1. Upload artifacts")
         uploaded = st.file_uploader(
-            "SQL scripts, Databricks notebooks, DLT pipelines, ADF pipeline JSON",
+            "SQL scripts, notebooks, DLT pipelines, ADF/Power BI JSON, ETL control tables (.csv), "
+            "and text documents (.txt, .md, .docx, .pdf, .xlsx)",
             accept_multiple_files=True,
-            type=["sql", "ipynb", "py", "json"],
+            type=["sql", "ipynb", "py", "json", "csv", "txt", "md", "docx", "pdf", "xlsx"],
         )
 
         st.subheader("2. Configuration")
@@ -542,7 +555,7 @@ def page_new_run() -> None:
         )
         artifact_types_hint = col_types.text_input(
             "Artifact type hints (optional)",
-            placeholder="sql,notebook,dlt,adf  (one per file, in order)",
+            placeholder="sql,notebook,dlt,adf,text  (one per file, in order)",
             help="Leave blank for auto-detection. Use this to disambiguate e.g. a .json that is an ADF pipeline.",
         )
 
@@ -568,6 +581,7 @@ def page_new_run() -> None:
         if result:
             run_id = result["run_id"]
             st.session_state.run_id = run_id
+            st.query_params["run"] = run_id
             st.session_state.last_run_result = result
             st.success(f"Run started: `{run_id}`")
         else:
@@ -742,7 +756,9 @@ def page_lineage_graph() -> None:
                         f"**Table lineage:** `{source_name}` → `{target_name}`  \n"
                         f"**System boundary:** {edge.get('system_boundary') or '—'}  \n"
                         f"**Transformation:** {edge.get('transformation') or '—'}  \n"
-                        f"**Table confidence:** {edge.get('confidence', 0):.0%} "
+                        + (f"**⚠ Unexplained helpers:** {', '.join(edge['opaque_calls'])}  \n"
+                           if edge.get('opaque_calls') else "")
+                        + f"**Table confidence:** {edge.get('confidence', 0):.0%} "
                         f"({edge.get('confidence_level', 'low')})  \n"
                         f"**Approval status:** {review_status}  \n"
                         f"**Approval obtained from:** "
@@ -802,7 +818,9 @@ def page_lineage_graph() -> None:
                             "Rejection reason (required when rejecting)",
                             key=f"graph_review_reason_{edge['id']}",
                         )
-                        approve_col, reject_col = st.columns(2)
+                        if edge.get("stewardship_flag"):
+                            st.info("🏷️ Stewardship required (set by a Data Steward).")
+                        approve_col, reject_col, flag_col = st.columns(3)
                         if approve_col.button(
                             "✅ Approve lineage",
                             key=f"graph_approve_{edge['id']}",
@@ -813,8 +831,6 @@ def page_lineage_graph() -> None:
                                     run_id,
                                     edge["id"],
                                     "approve",
-                                    reviewer,
-                                    reviewer_role,
                                 )
                             if result:
                                 st.success("Lineage edge approved.")
@@ -832,13 +848,25 @@ def page_lineage_graph() -> None:
                                         run_id,
                                         edge["id"],
                                         "reject",
-                                        reviewer,
-                                        reviewer_role,
                                         reason,
                                     )
                                 if result:
                                     st.success("Lineage edge rejected.")
                                     st.rerun()
+                        if ROLE_RANK.get(reviewer_role, 0) >= ROLE_RANK["Domain Steward"] and flag_col.button(
+                            "🏷️ Stewardship required",
+                            key=f"graph_flag_{edge['id']}",
+                        ):
+                            with st.spinner("Saving flag…"):
+                                result = _api_call(
+                                    client().review_lineage_edge,
+                                    run_id,
+                                    edge["id"],
+                                    "flag_stewardship",
+                                )
+                            if result:
+                                st.success("Flagged: stewardship required.")
+                                st.rerun()
         else:
             empty_state("↔️", "No table relationships available")
 
@@ -981,6 +1009,7 @@ def page_submit_responses() -> None:
 
     upload_answers = {}
     upload_errors = []
+    upload_artifacts: list[dict] = []   # scripts/notebooks/ADF-PBI JSON sent as the answer
 
     # Each question accepts either typed text or an uploaded document. The
     # extracted document text is associated with this question's gap ID.
@@ -995,14 +1024,25 @@ def page_submit_responses() -> None:
                     placeholder="Type your answer here…",
                     label_visibility="collapsed",
                 )
-        uploaded = st.file_uploader(
-            "OR Upload a response document",
-            type=["txt", "docx", "xlsx", "pdf", "json"],
+        uploaded_files = st.file_uploader(
+            "OR Upload response documents or lineage scripts",
+            type=["txt", "docx", "xlsx", "pdf", "json", "sql", "py", "ipynb"],
             key=f"response_file_{gap_id}",
-            help="Upload a document containing the answer to this question.",
+            accept_multiple_files=True,
+            help="Upload one or more documents with the answer, or .sql / .py / .ipynb scripts and "
+                 "ADF / Power BI .json that contain the missing lineage (e.g. a notebook plus its "
+                 "helper modules) — the agent parses them all.",
         )
-        if uploaded is not None:
+        answer_parts: list[str] = []
+        for uploaded in uploaded_files or []:
             try:
+                kind, artifact = classify_upload(uploaded.name, uploaded.getvalue())
+                if kind == "artifact":
+                    upload_artifacts.extend(build_artifact_responses(
+                        artifact, responder_role, run_id, explicit_gap_ids=[gap_id],
+                    ))
+                    st.caption(f"🧩 Lineage artifact ready to parse: {uploaded.name}")
+                    continue
                 extracted_text = extract_text_from_file(
                     uploaded.name, uploaded.getvalue()
                 ).strip()
@@ -1016,16 +1056,19 @@ def page_submit_responses() -> None:
                     for item in parsed
                     if item.get("gap_id") == gap_id and item.get("raw_answer", "").strip()
                 ]
-                upload_answers[gap_id] = "\n".join(matching) or extracted_text
-                if not upload_answers[gap_id]:
+                text = "\n".join(matching) or extracted_text
+                if not text:
                     upload_errors.append(f"{uploaded.name}: no answer text found")
                 else:
+                    answer_parts.append(text)
                     st.caption(f"📄 Uploaded answer ready: {uploaded.name}")
-            except (FileHandlerError, ValueError) as exc:
+            except (FileHandlerError, ArtifactReplyError, ValueError) as exc:
                 upload_errors.append(f"{uploaded.name}: {exc}")
             except Exception as exc:
                 upload_errors.append(f"{uploaded.name}: {exc}")
-        
+        if answer_parts:
+            upload_answers[gap_id] = "\n".join(answer_parts)
+
         st.divider()
 
     col_submit, col_clear = st.columns([2, 1])
@@ -1055,7 +1098,7 @@ def page_submit_responses() -> None:
             if answer:
                 lines.append(f"[REF:{q['gap_id']}]: {answer}")
 
-        if not lines:
+        if not lines and not upload_artifacts:
             st.error("Please provide at least one answer before submitting.")
             return
 
@@ -1064,7 +1107,8 @@ def page_submit_responses() -> None:
         sender = responder_role
         raw = [{"from": sender, "subject": f"[Lineage Agent] Run {run_id} — reply",
                 "body": reply_text}]
-        parsed = parse_email_responses(raw)
+        parsed = parse_email_responses(raw) if lines else []
+        parsed.extend(upload_artifacts)
 
         for p in parsed:
             p["run_id"] = run_id
@@ -1114,15 +1158,23 @@ def page_publish() -> None:
 
     lineage = _api_call(client().get_lineage, run_id)
     lineage_edges = (lineage or {}).get("edges", [])
-    lineage_approved = bool(lineage_edges) and all(
-        edge.get("review_status") == "approved"
+    owner_approved = [
+        edge for edge in lineage_edges
+        if edge.get("review_status") == "approved"
         and role_can_publish(role_for_user(edge.get("reviewed_by")))
-        for edge in lineage_edges
+    ]
+    lineage_approved = bool(owner_approved) and role_can_publish(
+        st.session_state.authenticated_role
     )
-    if not lineage_approved:
-        st.warning(
-            "Publishing is locked until every lineage edge is approved by a "
-            "Data Owner."
+    pending_count = len(lineage_edges) - len(owner_approved)
+    if not owner_approved:
+        st.warning("Publishing is locked until a Data Owner approves at least one lineage edge.")
+    elif not role_can_publish(st.session_state.authenticated_role):
+        st.warning("Only a Data Owner can publish.")
+    elif pending_count:
+        st.info(
+            f"{len(owner_approved)} Data Owner-approved edge(s) will be published; "
+            f"{pending_count} pending or rejected edge(s) will be skipped."
         )
 
     # Compute catalog_ready BEFORE rendering the columns so the button's
@@ -1174,7 +1226,7 @@ def page_publish() -> None:
         help=(
             f"Configure {catalog.capitalize()} credentials in .env first"
             if not catalog_ready
-            else "Every lineage edge requires approval from a Data owner role"
+            else "Needs a Data Owner login and at least one Data Owner-approved edge"
             if not lineage_approved
             else None
         ),
@@ -1195,6 +1247,11 @@ def _render_publish_result(result: dict) -> None:
     cols[1].metric("Nodes", result.get("nodes_published", 0))
     cols[2].metric("Edges", result.get("edges_published", 0))
     cols[3].metric("Errors", len(result.get("errors", [])))
+
+    skipped = result.get("edges_not_published") or []
+    if skipped:
+        with st.expander(f"⏸️ {len(skipped)} edge(s) not published"):
+            st.dataframe(pd.DataFrame(skipped), use_container_width=True, hide_index=True)
 
     if result.get("errors"):
         with st.expander("❌ Errors"):
@@ -1282,6 +1339,46 @@ def _render_publish_result(result: dict) -> None:
 # Page: Audit Trail
 # ---------------------------------------------------------------------------
 
+def _render_governance(run_id: str) -> None:
+    """Evidence of the trust controls applied to this run."""
+    gov = _api_call(client().get_governance, run_id)
+    if not gov:
+        return
+    llm, ev = gov["llm"], gov["evidence"]
+    human, gate = gov["human_oversight"], gov["publish_gate"]
+
+    st.subheader("🛡️ Governance evidence")
+    metric_row([
+        ("AI-inferred edges", str(ev["ai_inferred"]), None),
+        ("Deterministic edges", str(ev["deterministic"]), None),
+        ("Human-confirmed edges", str(ev["human_confirmed"]), None),
+        ("Open gaps", str(gov["open_gaps"]), None),
+    ])
+    metric_row([
+        ("LLM calls", str(llm["calls"]), None),
+        ("Fell back to rules", str(llm["fallbacks_to_deterministic"]), None),
+        ("Human decisions", str(human["decisions"]), None),
+        ("SME replies", str(human["sme_replies"]), None),
+    ])
+    metric_row([
+        ("Publishable (Data Owner approved)", str(gate["publishable"]), None),
+        ("Withheld by gate", str(gate["withheld"]), None),
+        ("Stewardship flagged", str(gate["stewardship_flagged"]), None),
+        ("Audit entries", str(gov["audit_entries"]), None),
+    ])
+    details = []
+    if llm["models"]:
+        details.append(f"Models used: {', '.join(llm['models'])} · {llm['total_tokens']} tokens")
+    if human["by_role"]:
+        details.append("Decisions by role: " + ", ".join(f"{r} {n}" for r, n in human["by_role"].items()))
+    if gate["withheld"]:
+        details.append(f"Withheld: {gate['withheld_pending']} pending Data Owner approval, "
+                       f"{gate['withheld_rejected']} rejected")
+    if details:
+        st.caption(" · ".join(details))
+    st.divider()
+
+
 def page_audit_trail() -> None:
     section_header("📜 Audit Trail",
                    "Full history of every action taken during this run")
@@ -1289,6 +1386,8 @@ def page_audit_trail() -> None:
     run_id = _require_run()
     if not run_id:
         return
+
+    _render_governance(run_id)
 
     audit = _api_call(client().get_audit, run_id)
     if not audit:
@@ -1330,6 +1429,19 @@ def _require_run() -> str | None:
             st.session_state.page = "New Run"
             st.rerun()
         return None
+    if st.session_state.get("_run_needs_validation"):
+        st.session_state["_run_needs_validation"] = False
+        if _api_call(client().get_run, st.session_state.run_id) is None:
+            st.warning(
+                "The run referenced in this URL is no longer available "
+                "(the server may have restarted). Select a run from the Dashboard."
+            )
+            st.session_state.run_id = None
+            st.query_params.pop("run", None)
+            if st.button("📊 Go to Dashboard"):
+                st.session_state.page = "Dashboard"
+                st.rerun()
+            return None
     return st.session_state.run_id
 
 

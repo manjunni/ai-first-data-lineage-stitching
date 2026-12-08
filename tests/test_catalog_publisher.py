@@ -23,6 +23,15 @@ from src.graph.models import (
 # Helpers
 # ---------------------------------------------------------------------------
 
+@pytest.fixture(autouse=True)
+def _owner_user():
+    with patch(
+        "src.auth.settings.lineage_users_json",
+        '{"owner@corp.com":{"password":"x","role":"Data Owner"}}',
+    ):
+        yield
+
+
 def _node(name: str, system: SystemType = SystemType.DATABRICKS,
           full_path: str | None = None, description: str = "") -> LineageNode:
     return LineageNode(name=name, system=system,
@@ -40,6 +49,7 @@ def _edge(src: LineageNode, tgt: LineageNode,
         transformation=transformation, evidence="test",
         sme_approved_by=sme,
         column_mappings=column_mappings or [],
+        review_status="approved", reviewed_by="owner@corp.com",
     )
 
 

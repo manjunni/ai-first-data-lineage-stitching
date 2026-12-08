@@ -1,6 +1,7 @@
 langgraph>=0.2.0
 langchain>=0.3.0
 langchain-openai>=0.2.0
+langchain-anthropic>=0.3.0
 langchain-core>=0.3.0
 pydantic>=2.0.0
 fastapi>=0.115.0
@@ -14,7 +15,7 @@ python-dotenv>=1.0.0
 nbformat>=5.10.0
 sqlglot>=25.0.0
 pydantic-settings>=2.0.0
-streamlit>=1.0.0
+streamlit>=1.30.0
 
 # Optional: File format handlers for SME gap-fixing responses
 python-docx>=0.8.10

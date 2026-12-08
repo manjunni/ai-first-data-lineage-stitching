@@ -9,6 +9,10 @@ class Settings(BaseSettings):
     azure_openai_api_key: str = os.getenv("AZURE_OPENAI_API_KEY")
     azure_openai_deployment: str = os.getenv("AZURE_OPENAI_DEPLOYMENT")
 
+    llm_provider: str = os.getenv("LLM_PROVIDER") #"openai"  # "openai" or "anthropic"
+    anthropic_api_key: str = os.getenv("ANTHROPIC_API_KEY")
+    anthropic_model: str = os.getenv("ANTHROPIC_MODEL")#"claude-sonnet-5-5"
+
     azure_communication_connection_string: str = ""
     email_sender_address: str = ""
 
@@ -22,6 +26,7 @@ class Settings(BaseSettings):
 
     max_sme_iterations: int = 3
     lineage_users_json: str = ""
+    auth_secret: str = ""  # signs session tokens; set in production
 
     # Alation
     alation_base_url: str = ""           # e.g. https://your-org.alationcloud.com

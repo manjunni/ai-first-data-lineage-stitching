@@ -87,6 +87,8 @@ are read from the environment and are not stored in lineage data:
 
 ```dotenv
 LINEAGE_USERS_JSON={"owner@company.com":{"password":"change-me","role":"Data Owner"},"steward@company.com":{"password":"change-me","role":"Domain Steward"},"sme@company.com":{"password":"change-me","role":"SME"},"analyst@company.com":{"password":"change-me","role":"Analyst"}}
+AUTH_SECRET=a-long-random-string  # signs login tokens; set in production
+
 ```
 
 The Streamlit app requires login before showing the agent. Missing-lineage edge
