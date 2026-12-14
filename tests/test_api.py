@@ -82,6 +82,15 @@ def mock_agent():
         yield agent_mock, run_id, state_values
 
 
+@pytest.fixture(autouse=True)
+def mock_auth_config():
+    with patch(
+        "src.auth.settings.lineage_users_json",
+        '{"test@example.com":{"password":"test-password","role":"Analyst"}}',
+    ):
+        yield
+
+
 @pytest.fixture
 def client(mock_agent):
     from src.api.main import app
@@ -146,18 +155,18 @@ class TestStartRun:
 
     def test_returns_201_with_run_id(self, client):
         c, (mock, run_id, state) = client
-        resp = c.post("/runs", files=[_sql_file()], data={"catalog": "dry_run"})
+        resp = c.post("/runs", files=[_sql_file()], data={"catalog": "dry_run"}, headers=_H("test@example.com"))
         assert resp.status_code == 201
         assert "run_id" in resp.json()
 
     def test_agent_invoked_once(self, client):
         c, (mock, run_id, state) = client
-        c.post("/runs", files=[_sql_file()])
+        c.post("/runs", files=[_sql_file()], headers=_H("test@example.com"))
         mock.invoke.assert_called_once()
 
     def test_initial_state_contains_artifacts(self, client):
         c, (mock, run_id, state) = client
-        c.post("/runs", files=[_sql_file("SELECT 1")])
+        c.post("/runs", files=[_sql_file("SELECT 1")], headers=_H("test@example.com"))
         call_args = mock.invoke.call_args[0]
         initial_state = call_args[0]
         assert len(initial_state["artifacts"]) == 1
@@ -165,25 +174,25 @@ class TestStartRun:
 
     def test_catalog_param_in_initial_state(self, client):
         c, (mock, run_id, state) = client
-        c.post("/runs", files=[_sql_file()], data={"catalog": "alation"})
+        c.post("/runs", files=[_sql_file()], data={"catalog": "alation"}, headers=_H("test@example.com"))
         initial_state = mock.invoke.call_args[0][0]
         assert initial_state["target_catalog"] == "alation"
 
     def test_artifact_type_hint_passed(self, client):
         c, (mock, run_id, state) = client
-        c.post("/runs", files=[_sql_file()], data={"artifact_types": "sql"})
+        c.post("/runs", files=[_sql_file()], data={"artifact_types": "sql"}, headers=_H("test@example.com"))
         initial_state = mock.invoke.call_args[0][0]
         assert initial_state["artifacts"][0]["artifact_type"] == "sql"
 
     def test_multiple_files_uploaded(self, client):
         c, (mock, run_id, state) = client
-        c.post("/runs", files=[_sql_file(), _sql_file("SELECT 2")])
+        c.post("/runs", files=[_sql_file(), _sql_file("SELECT 2")], headers=_H("test@example.com"))
         initial_state = mock.invoke.call_args[0][0]
         assert len(initial_state["artifacts"]) == 2
 
     def test_response_has_status(self, client):
         c, (mock, run_id, state) = client
-        resp = c.post("/runs", files=[_sql_file()])
+        resp = c.post("/runs", files=[_sql_file()], headers=_H("test@example.com"))
         assert "status" in resp.json()
 
 
@@ -377,10 +386,11 @@ class TestSubmitResponsesFiles:
 
         gap_id = str(uuid.uuid4())
         text_input = f"[REF:{gap_id}]: The source is sales_db.customer"
-        
+
         resp = c.post(
             f"/runs/{run_id}/responses/files",
             data={"text": text_input, "sme_email": "sme@corp.com"},
+            headers=_H("test@example.com"),
         )
         assert resp.status_code == 200
         mock.invoke.assert_called_once()
@@ -392,11 +402,12 @@ class TestSubmitResponsesFiles:
 
         gap_id = str(uuid.uuid4())
         file_content = f"[REF:{gap_id}]: Data flows to ADLS bronze layer"
-        
+
         resp = c.post(
             f"/runs/{run_id}/responses/files",
             files={"files": ("response.txt", io.BytesIO(file_content.encode()), "text/plain")},
             data={"sme_email": "sme@corp.com"},
+            headers=_H("test@example.com"),
         )
         assert resp.status_code == 200
         mock.invoke.assert_called_once()
@@ -410,7 +421,7 @@ class TestSubmitResponsesFiles:
         gap_id_2 = str(uuid.uuid4())
         file1_content = f"[REF:{gap_id_1}]: Source is sales_db"
         file2_content = f"[REF:{gap_id_2}]: Target is ADLS"
-        
+
         resp = c.post(
             f"/runs/{run_id}/responses/files",
             files=[
@@ -418,6 +429,7 @@ class TestSubmitResponsesFiles:
                 ("files", ("response2.txt", io.BytesIO(file2_content.encode()), "text/plain")),
             ],
             data={"sme_email": "sme@corp.com"},
+            headers=_H("test@example.com"),
         )
         assert resp.status_code == 200
 
@@ -430,11 +442,12 @@ class TestSubmitResponsesFiles:
         gap_id_2 = str(uuid.uuid4())
         file_content = f"[REF:{gap_id_1}]: From file"
         text_input = f"[REF:{gap_id_2}]: From text"
-        
+
         resp = c.post(
             f"/runs/{run_id}/responses/files",
             files={"files": ("response.txt", io.BytesIO(file_content.encode()), "text/plain")},
             data={"text": text_input, "sme_email": "sme@corp.com"},
+            headers=_H("test@example.com"),
         )
         assert resp.status_code == 200
 
@@ -446,6 +459,7 @@ class TestSubmitResponsesFiles:
         resp = c.post(
             f"/runs/{run_id}/responses/files",
             data={"sme_email": "sme@corp.com"},
+            headers=_H("test@example.com"),
         )
         assert resp.status_code == 400
         assert "No gap responses found" in resp.json()["detail"]
@@ -456,6 +470,7 @@ class TestSubmitResponsesFiles:
         resp = c.post(
             f"/runs/{run_id}/responses/files",
             data={"text": "[REF:gap-001]: answer"},
+            headers=_H("test@example.com"),
         )
         assert resp.status_code == 409
 
@@ -465,6 +480,7 @@ class TestSubmitResponsesFiles:
         resp = c.post(
             f"/runs/{uuid.uuid4()}/responses/files",
             data={"text": "[REF:gap-001]: answer"},
+            headers=_H("test@example.com"),
         )
         assert resp.status_code == 404
 
@@ -478,6 +494,7 @@ class TestSubmitResponsesFiles:
             f"/runs/{run_id}/responses/files",
             files={"files": ("response.xyz", io.BytesIO(b"content"), "application/octet-stream")},
             data={"sme_email": "sme@corp.com"},
+            headers=_H("test@example.com"),
         )
         assert resp.status_code == 400
         assert "Failed to process file" in resp.json()["detail"]
@@ -494,6 +511,7 @@ class TestSubmitResponsesFiles:
                 ("files", ("nb.py", io.BytesIO(b"df = spark.table('x.y')"), "text/plain")),
             ],
             data={"sme_email": "sme@corp.com"},
+            headers=_H("test@example.com"),
         )
         assert resp.status_code == 200
         resumed = mock.invoke.call_args[0][0].resume
@@ -509,6 +527,7 @@ class TestSubmitResponsesFiles:
         resp = c.post(
             f"/runs/{run_id}/responses/files",
             files={"files": ("bad.py", io.BytesIO(b"\x00\x01"), "application/octet-stream")},
+            headers=_H("test@example.com"),
         )
         assert resp.status_code == 400
 
@@ -899,7 +918,7 @@ class TestListRuns:
 
     def test_returns_run_after_start(self, client):
         c, (agent_mock, run_id, state) = client
-        c.post("/runs", files=[_sql_file()])
+        c.post("/runs", files=[_sql_file()], headers=_H("test@example.com"))
         resp = c.get("/runs")
         assert resp.status_code == 200
         data = resp.json()
@@ -910,14 +929,14 @@ class TestListRuns:
 
     def test_status_filter_excludes_non_matching(self, client):
         c, _ = client
-        c.post("/runs", files=[_sql_file()])
+        c.post("/runs", files=[_sql_file()], headers=_H("test@example.com"))
         resp = c.get("/runs?status=never_matches_this")
         assert resp.status_code == 200
         assert resp.json() == []
 
     def test_status_filter_includes_matching(self, client):
         c, (agent_mock, run_id, state) = client
-        c.post("/runs", files=[_sql_file()])
+        c.post("/runs", files=[_sql_file()], headers=_H("test@example.com"))
         run_status = state.get("status", "unknown")
         resp = c.get(f"/runs?status={run_status}")
         assert resp.status_code == 200

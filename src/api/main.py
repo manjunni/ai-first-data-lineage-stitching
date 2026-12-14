@@ -165,6 +165,7 @@ async def start_run(
     files: list[UploadFile] = File(...),
     artifact_types: str = Form(default=""),
     catalog: str = Form(default="dry_run"),
+    user: AuthenticatedUser = Depends(current_user),
 ):
     """
     Start a new lineage run by uploading one or more artifact files.
@@ -181,9 +182,16 @@ async def start_run(
     _run_registry[run_id] = datetime.now(timezone.utc).isoformat()
     type_hints = [t.strip() for t in artifact_types.split(",")] if artifact_types else []
 
+    total_size = 0
     artifacts = []
     for i, upload in enumerate(files):
         content = await upload.read()
+        total_size += len(content)
+        if total_size > settings.max_run_upload_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Total upload size ({total_size} bytes) exceeds limit ({settings.max_run_upload_bytes} bytes)"
+            )
         if upload.filename.lower().endswith(DOC_EXTENSIONS):
             # Text documents: convert to text up front (never executed); cap the size
             # because the LLM reads them.
@@ -506,6 +514,7 @@ async def submit_sme_responses_files(
     text: Optional[str] = Form(None, description="Direct text input (alternative to files)"),
     sme_email: Optional[str] = Form(None, description="SME email address"),
     gap_ids: Optional[str] = Form(None, description="Optional comma-separated gap ids the uploaded artifact(s) answer"),
+    user: AuthenticatedUser = Depends(current_user),
 ):
     """
     Submit SME gap-fixing responses via file upload or direct text.
