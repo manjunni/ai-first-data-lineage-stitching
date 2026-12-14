@@ -2,9 +2,10 @@
 import io
 import os
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, MagicMock
 
 import pytest
+from fastapi.testclient import TestClient
 
 from src.graph.gap_detector import detect_gaps
 from src.graph.models import (
@@ -18,6 +19,11 @@ from src.parsers.text_doc_parser import TextDocParser
 from src.scoring.confidence import score_graph
 from src.sme.artifact_replies import classify_upload, feed_table_artifact
 from src.sme.question_generator import generate_questions
+from src.auth import issue_token
+
+
+def _H(user: str) -> dict:
+    return {"Authorization": f"Bearer {issue_token(user)}"}
 from src.sme.response_processor import apply_responses_to_graph
 
 CSV = (
@@ -224,10 +230,10 @@ def test_docx_reply_with_feed_table_also_yields_an_artifact():
 
 
 def test_new_run_accepts_docx_and_extracts_text(monkeypatch):
-    from unittest.mock import MagicMock
-    from fastapi.testclient import TestClient
     from docx import Document
     from src.api import main
+    from src import auth
+    monkeypatch.setattr(auth.settings, "lineage_users_json", '{"test@example.com":{"password":"test-password","role":"Analyst"}}')
     agent = MagicMock()
     agent.get_state.return_value = MagicMock(values={"run_id": "r", "status": "parsed", "iteration": 0,
                                                      "lineage_graph": None, "gaps": [], "sme_questions": [],
@@ -236,11 +242,11 @@ def test_new_run_accepts_docx_and_extracts_text(monkeypatch):
     buf = io.BytesIO(); d.save(buf)
     with patch.object(main, "_get_agent", return_value=agent):
         c = TestClient(main.app)
-        r = c.post("/runs", files=[("files", ("design.docx", buf.getvalue(), "application/octet-stream"))])
+        r = c.post("/runs", files=[("files", ("design.docx", buf.getvalue(), "application/octet-stream"))], headers=_H("test@example.com"))
         assert r.status_code == 201, r.text
         sent = agent.invoke.call_args[0][0]["artifacts"][0]
         assert sent["filename"] == "design.docx" and "customer_raw is loaded into" in sent["content"]
-        bad = c.post("/runs", files=[("files", ("broken.docx", b"not a docx", "application/octet-stream"))])
+        bad = c.post("/runs", files=[("files", ("broken.docx", b"not a docx", "application/octet-stream"))], headers=_H("test@example.com"))
         assert bad.status_code == 422
 
 

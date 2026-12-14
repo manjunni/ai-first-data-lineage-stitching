@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     cosmos_container: str = "checkpoints"
 
     max_sme_iterations: int = 3
+    max_run_upload_bytes: int = 100 * 1024 * 1024  # 100 MB limit for initial run uploads
     lineage_users_json: str = ""
     auth_secret: str = ""  # signs session tokens; set in production
 
