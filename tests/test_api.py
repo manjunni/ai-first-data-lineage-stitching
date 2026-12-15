@@ -694,6 +694,36 @@ class TestPublishEndpoints:
         assert resp.status_code == 200
         mock_pub.publish.assert_called_once()
 
+    def test_publish_records_acting_user_in_audit_trail(self, client):
+        c, (mock, run_id, state) = client
+        state["status"] = "finalized"
+        edge = state["lineage_graph"].edges[0]
+        edge.review_status = "approved"
+        edge.reviewed_by = "owner@company.com"
+
+        with patch(
+            "src.auth.settings.lineage_users_json",
+            '{"owner@company.com":{"password":"change-me","role":"Data Owner"}}',
+        ), patch("src.api.main.get_publisher") as mock_get_pub:
+            mock_pub = MagicMock()
+            mock_pub.publish.return_value = PublishResult(
+                status="dry_run", catalog="dry_run", run_id=run_id,
+                nodes_published=2, edges_published=1,
+            )
+            mock_get_pub.return_value = mock_pub
+            resp = c.post(f"/runs/{run_id}/publish", json={"catalog": "dry_run"}, headers=_H("owner@company.com"))
+
+        assert resp.status_code == 200
+        # Verify that update_state was called with an audit entry containing published_by
+        mock.update_state.assert_called_once()
+        audit_update = mock.update_state.call_args[0][1]
+        audit_entries = audit_update.get("audit_trail", [])
+        assert len(audit_entries) == 1
+        assert audit_entries[0]["step"] == "publish"
+        assert audit_entries[0]["published_by"] == "owner@company.com"
+        assert audit_entries[0]["role"] == "Data Owner"
+        assert audit_entries[0]["catalog"] == "dry_run"
+
     def test_publish_rejected_without_data_owner_approval(self, client):
         c, (mock, run_id, state) = client
         state["status"] = "finalized"
