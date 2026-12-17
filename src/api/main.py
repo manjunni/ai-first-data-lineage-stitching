@@ -776,6 +776,19 @@ async def publish_run(
     publisher = get_publisher(body.catalog)
     result = await asyncio.to_thread(publisher.publish, graph, run_id)
 
+    # Record the publish action in the audit trail with the acting user
+    if result.success:
+        audit_entry = {
+            "step": "publish",
+            "published_by": user.username,
+            "role": user.role,
+            "catalog": body.catalog,
+            "nodes_published": result.nodes_published,
+            "edges_published": result.edges_published,
+            "ts": datetime.now(timezone.utc).isoformat(),
+        }
+        _get_agent().update_state(_config(run_id), {"audit_trail": [audit_entry]})
+
     return _publish_result_to_response(run_id, result, graph)
 
 
