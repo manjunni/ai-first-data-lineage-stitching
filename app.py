@@ -1118,15 +1118,21 @@ def page_submit_responses() -> None:
 
         if result:
             st.session_state.last_run_result = result
-            # Clear answer inputs after successful submission
+            # Clear answer inputs and file uploads after successful submission
             for q in questions:
                 st.session_state.pop(f"answer_{q['gap_id']}", None)
+                st.session_state.pop(f"response_file_{q['gap_id']}", None)
             st.success("✅ Responses submitted! The run is continuing.")
+            # Force a rerun to refresh the page and show updated status
+            st.session_state.refresh_run = True
+            st.rerun()
         else:
             st.error("Failed to submit responses.")
 
-    if st.session_state.last_run_result and st.session_state.run_id:
+    if st.session_state.last_run_result and st.session_state.run_id and not st.session_state.get("refresh_run"):
         _show_run_result(st.session_state.last_run_result)
+    elif st.session_state.get("refresh_run"):
+        st.session_state.refresh_run = False
 
 
 # ---------------------------------------------------------------------------
