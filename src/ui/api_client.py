@@ -59,7 +59,7 @@ class LineageApiClient:
     # ------------------------------------------------------------------
 
     def submit_responses(self, run_id: str, responses: list[dict]) -> Optional[dict]:
-        return self._post(f"/runs/{run_id}/responses", {"responses": responses})
+        return self._post(f"/runs/{run_id}/responses", {"responses": responses}, timeout=300)
 
     def submit_response_files(
         self,
@@ -78,6 +78,7 @@ class LineageApiClient:
             f"/runs/{run_id}/responses/files",
             files=files,
             data=data,
+            timeout=300,
         )
 
     # ------------------------------------------------------------------
@@ -143,9 +144,9 @@ class LineageApiClient:
         except Exception as exc:
             raise ApiError(0, str(exc)) from exc
 
-    def _post(self, path: str, body: dict) -> Optional[dict]:
+    def _post(self, path: str, body: dict, timeout: int = 60) -> Optional[dict]:
         try:
-            resp = self._session.post(f"{self.base_url}{path}", json=body, timeout=60)
+            resp = self._session.post(f"{self.base_url}{path}", json=body, timeout=timeout)
             resp.raise_for_status()
             return resp.json()
         except requests.HTTPError as exc:
@@ -153,10 +154,10 @@ class LineageApiClient:
         except Exception as exc:
             raise ApiError(0, str(exc)) from exc
 
-    def _post_multipart(self, path: str, files: list, data: dict) -> Optional[dict]:
+    def _post_multipart(self, path: str, files: list, data: dict, timeout: int = 120) -> Optional[dict]:
         try:
             resp = self._session.post(
-                f"{self.base_url}{path}", files=files, data=data, timeout=120
+                f"{self.base_url}{path}", files=files, data=data, timeout=timeout
             )
             resp.raise_for_status()
             return resp.json()
